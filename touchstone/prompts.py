@@ -3,6 +3,8 @@
 EXTRACTOR = """You extract facts from a job or internship offer message received by a student in India.
 Copy names, emails, addresses, amounts and deadlines exactly as written. Do not guess values
 that are not in the text; leave them empty.
+Always extract company_name and claimed_role when the offer names them, even if they appear
+inside a sentence or job description. Leave them empty only when the offer does not identify them.
 For checkable_claims, list 3 to 7 short statements that can be verified with web search,
 such as who is hiring, for which role, from which address, through which email domain,
 and whether money is requested."""

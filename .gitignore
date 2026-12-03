@@ -10,6 +10,10 @@ __pycache__/
 # SERP cache
 .serp_cache/
 
+# Persisted eligible career contexts
+/data/career_contexts.sqlite3*
+/data/hireguard.db*
+
 # Virtual environments
 venv/
 env/

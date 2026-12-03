@@ -1,4 +1,5 @@
 import { motion } from "framer-motion";
+import { Icon } from "./Icons.jsx";
 
 export function HireGuardMark({ size = 30, draw = true }) {
   return (
@@ -15,7 +16,7 @@ export function HireGuardMark({ size = 30, draw = true }) {
   );
 }
 
-export function TopBar() {
+export function TopBar({ page = "home", onPageChange = () => {} }) {
   return (
     <header className="topbar">
       <div className="wrap topbar-inner">
@@ -24,29 +25,56 @@ export function TopBar() {
           <span className="brand-name">HireGuard <em>AI</em></span>
         </a>
         <nav className="topnav" aria-label="Main">
-          <a href="#home">Home</a>
-          <a href="#how">How It Works</a>
-          <a href="#check">Verify Job</a>
-          <a href="#career">Career Assistance</a>
-          <a href="#about">About</a>
+          {page === "history" ? (
+            <>
+              <a href="#home" onClick={(event) => { event.preventDefault(); onPageChange("home"); }}>Back to Verification</a>
+              <a href="#history" aria-current="page"><Icon name="history" size={15} /> History</a>
+            </>
+          ) : (
+            <>
+              <a href="#home">Home</a>
+              <a href="#how">How It Works</a>
+              <a href="#check">Verify Job</a>
+              <a href="#career">Career Assistance</a>
+              <a href="#about">About</a>
+              <a
+                href="#history"
+                onClick={(event) => { event.preventDefault(); onPageChange("history"); }}
+              >
+                <Icon name="history" size={15} /> History
+              </a>
+            </>
+          )}
         </nav>
       </div>
     </header>
   );
 }
 
-export function Footer() {
+export function Footer({ onPageChange = () => {} }) {
   return (
     <footer className="footer">
-      <div className="wrap footer-inner">
-        <div className="footer-brand"><HireGuardMark size={22} draw={false} /> HireGuard AI</div>
-        <strong>Agentic AI Based Fake Job &amp; Internship Verification System</strong>
-        <p>Verify Opportunities. Protect Your Career.</p>
-        <p>
-          HireGuard AI gives evidence, not legal advice. If you've already paid, report it at{" "}
-          <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer">cybercrime.gov.in</a> or call <b>1930</b>.
-        </p>
-        <p className="muted">Search powered by SerpApi</p>
+      <div className="wrap footer-grid">
+        <div className="footer-inner">
+          <div className="footer-brand"><HireGuardMark size={22} draw={false} /> HireGuard AI</div>
+          <strong>Agentic AI Based Fake Job &amp; Internship Verification System</strong>
+          <p>Verify Opportunities. Protect Your Career.</p>
+          <p className="muted">Four-agent analysis with evidence from available search sources.</p>
+        </div>
+        <div className="footer-links">
+          <b>Explore</b>
+          <button type="button" onClick={() => onPageChange("home")}>Verification</button>
+          <button type="button" onClick={() => onPageChange("history")}>Verification History</button>
+        </div>
+        <div className="footer-inner footer-safety">
+          <b>Stay safe</b>
+          <p>Automated findings are guidance, not a guarantee. Confirm important details through official company channels.</p>
+          <p>If you've already paid, report it at{" "}
+            <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer">cybercrime.gov.in</a>
+            {" "}or call <b>1930</b>.
+          </p>
+          <p className="muted">Search powered by SerpApi · © {new Date().getFullYear()} HireGuard AI</p>
+        </div>
       </div>
     </footer>
   );

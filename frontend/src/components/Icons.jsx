@@ -16,6 +16,9 @@ const PATHS = {
   arrow: <path d="M5 12h14M13 6l6 6-6 6" />,
   chev: <path d="m6 9 6 6 6-6" />,
   external: <path d="M14 5h5v5M19 5l-8 8M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4" />,
+  history: (<><path d="M3.5 11a8.5 8.5 0 1 1 2.4 6" /><path d="M3.5 5.5V11h5.5M12 7v5l3 2" /></>),
+  download: (<><path d="M12 3v11m0 0 4-4m-4 4-4-4" /><path d="M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4" /></>),
+  trash: (<><path d="M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3" /></>),
 };
 
 export function Icon({ name, size = 16, className = "" }) {

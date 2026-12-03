@@ -11,25 +11,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import pathlib
 import queue
+import re
+import secrets
 import threading
 import time
 from collections import defaultdict
+from typing import Literal
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from fastapi import FastAPI, HTTPException, Query, Request, Response  # noqa: E402
+from starlette.datastructures import UploadFile as StarletteUploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from touchstone.pipeline import investigate  # noqa: E402
+from touchstone.career import (  # noqa: E402
+    CareerError,
+    VerificationContextStore,
+    generate_career_chat,
+    generate_career_module,
+)
+from touchstone.preprocessing import (  # noqa: E402
+    MAX_EXTRACTED_CHARS,
+    MAX_PDF_PAGES,
+    MAX_UPLOAD_BYTES,
+    ExtractionError,
+    extract_upload,
+)
 from touchstone.serp_client import CachedBudgetClient  # noqa: E402
+from touchstone.history import (  # noqa: E402
+    HistoryReservation,
+    VerificationHistoryStore,
+    sanitize_job_description,
+)
+from touchstone.reports import build_verification_pdf  # noqa: E402
 
 ROOT = pathlib.Path(__file__).parent
 WEB = ROOT / "frontend" / "dist"
@@ -43,6 +67,88 @@ MAX_BUDGET = int(os.getenv("TOUCHSTONE_MAX_BUDGET", "16"))
 DAILY_LIMIT = int(os.getenv("TOUCHSTONE_DAILY_LIMIT", "3"))
 _runs: dict[str, list[float]] = defaultdict(list)
 _runs_lock = threading.Lock()
+_extraction_slots = threading.BoundedSemaphore(2)
+_career_contexts = VerificationContextStore(
+    db_path=ROOT / "data" / "career_contexts.sqlite3",
+)
+_verification_history = VerificationHistoryStore(ROOT / "data" / "hireguard.db")
+_logger = logging.getLogger("hireguard.history")
+_SESSION_COOKIE = "hireguard_session"
+_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
+_HISTORY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{30,64}$")
+_HISTORY_VERDICTS = {
+    "LIKELY_SCAM",
+    "SUSPICIOUS",
+    "LIKELY_LEGIT",
+    "NOT_ENOUGH_EVIDENCE",
+}
+
+
+class UploadBodyLimitMiddleware:
+    def __init__(self, app, max_request_bytes: int):
+        self.app = app
+        self.max_request_bytes = max_request_bytes
+        self.receive_slots = threading.BoundedSemaphore(4)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/api/extract" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                declared_length = 0
+            if declared_length > self.max_request_bytes:
+                response = JSONResponse(
+                    {"success": False, "error": "The upload request exceeds the configured size limit."},
+                    status_code=413,
+                )
+                await response(scope, receive, send)
+                return
+
+        if not self.receive_slots.acquire(blocking=False):
+            response = JSONResponse(
+                {"success": False, "error": "Upload service is at capacity. Try again shortly."},
+                status_code=503,
+            )
+            await response(scope, receive, send)
+            return
+
+        try:
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > self.max_request_bytes:
+                    response = JSONResponse(
+                        {"success": False, "error": "The upload request exceeds the configured size limit."},
+                        status_code=413,
+                    )
+                    await response(scope, receive, send)
+                    return
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+
+            body_sent = False
+
+            async def replay_body():
+                nonlocal body_sent
+                if body_sent:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                body_sent = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+            await self.app(scope, replay_body, send)
+        finally:
+            self.receive_slots.release()
+
 
 app = FastAPI(title="Touchstone", docs_url=None, redoc_url=None)
 
@@ -58,6 +164,11 @@ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "")
 if FRONTEND_ORIGIN:
     ALLOWED_ORIGINS.append(FRONTEND_ORIGIN)
 
+# Keep CORS outside the upload limiter so its error responses include CORS headers.
+app.add_middleware(
+    UploadBodyLimitMiddleware,
+    max_request_bytes=MAX_UPLOAD_BYTES + 128 * 1024,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -71,6 +182,95 @@ class InvestigateRequest(BaseModel):
     offer: str = Field(min_length=20, max_length=8000)
     sender: str = Field("", max_length=200)
     budget: int = Field(12, ge=4, le=16)
+    input_type: Literal["text", "image", "pdf"] = "text"
+    request_id: str = Field(default_factory=lambda: secrets.token_urlsafe(24), min_length=16, max_length=64)
+
+
+class CareerRequest(BaseModel):
+    verification_id: str = Field(min_length=30, max_length=100)
+
+
+class CareerChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=1_000)
+
+
+class CareerChatRequest(CareerRequest):
+    question: str = Field(min_length=1, max_length=1_000)
+    history: list[CareerChatTurn] = Field(default_factory=list, max_length=8)
+
+
+def _session_for_request(request: Request) -> tuple[str, bool]:
+    existing = request.cookies.get(_SESSION_COOKIE, "")
+    if _SESSION_ID_PATTERN.fullmatch(existing):
+        return existing, False
+    return secrets.token_urlsafe(32), True
+
+
+def _set_session_cookie(response: Response, request: Request, session_id: str) -> None:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    secure = request.url.scheme == "https" or forwarded_proto == "https"
+    response.set_cookie(
+        _SESSION_COOKIE,
+        session_id,
+        httponly=True,
+        secure=secure,
+        samesite="none" if secure else "lax",
+        max_age=7 * 24 * 60 * 60,
+        path="/",
+    )
+
+
+def _career_error_response(exc: CareerError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse(
+        {"success": False, "error": str(exc)},
+        status_code=exc.status_code,
+        headers=headers,
+    )
+
+
+def _history_session_id(request: Request) -> str:
+    session_id = request.cookies.get(_SESSION_COOKIE, "")
+    if not _SESSION_ID_PATTERN.fullmatch(session_id):
+        raise HTTPException(401, "A valid browser session is required to access verification history.")
+    return session_id
+
+
+def _check_history_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin and origin not in ALLOWED_ORIGINS:
+        raise HTTPException(403, "This request origin is not allowed.")
+
+
+def _history_not_found() -> HTTPException:
+    return HTTPException(404, "Verification history record was not found.")
+
+
+def _history_replay_events(report: dict, verification_id: str, created_at: str):
+    career_context = report.get("career_context")
+    if career_context:
+        yield {"type": "verification_context", "data": career_context}
+    for event_type, key in (
+        ("claims", "claims"),
+        ("domain", "domain"),
+        ("verdict", "verdict"),
+        ("stats", "stats"),
+    ):
+        value = report.get(key)
+        if value is not None:
+            yield {"type": event_type, "data": value}
+    yield {
+        "type": "history_saved",
+        "data": {"verification_id": verification_id, "created_at": created_at},
+    }
+
+
+def _fail_history_request(session_id: str, request_id: str) -> None:
+    try:
+        _verification_history.fail(session_id, request_id)
+    except Exception:
+        _logger.exception("Could not mark a verification history request as failed.")
 
 
 def _client_ip(request: Request) -> str:
@@ -92,10 +292,16 @@ def _take_run(ip: str) -> int | None:
 
 
 @app.get("/api/config")
-def config() -> dict:
+def config(request: Request, response: Response) -> dict:
+    session_id, is_new = _session_for_request(request)
+    if is_new:
+        _set_session_cookie(response, request, session_id)
     return {
         "public": PUBLIC,
         "max_budget": min(MAX_BUDGET, 16),
+        "max_upload_bytes": MAX_UPLOAD_BYTES,
+        "max_pdf_pages": MAX_PDF_PAGES,
+        "max_extracted_chars": MAX_EXTRACTED_CHARS,
         "daily_limit": DAILY_LIMIT if PUBLIC else None,
         "llm": os.getenv("LLM_PROVIDER", "gemini"),
         "ready": bool((os.getenv("SERPAPI_API_KEY") or os.getenv("SERPAPI_KEY"))
@@ -112,6 +318,66 @@ def sample(name: str) -> dict:
     return {"text": path.read_text(encoding="utf-8")}
 
 
+async def _read_upload_limited(upload: StarletteUploadFile) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        chunk = await upload.read(min(64 * 1024, MAX_UPLOAD_BYTES - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise ExtractionError(
+                f"The file exceeds the {MAX_UPLOAD_BYTES / (1024 * 1024):g} MiB upload limit.",
+                413,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@app.post("/api/extract")
+async def extract_document(request: Request) -> dict:
+    form = await request.form(max_files=2, max_fields=4)
+    slot_acquired = False
+    try:
+        uploads = [
+            value for _, value in form.multi_items()
+            if isinstance(value, StarletteUploadFile)
+        ]
+        if len(uploads) != 1:
+            return JSONResponse(
+                {"success": False, "error": "Upload exactly one JPG, JPEG, PNG or PDF file."},
+                status_code=422,
+            )
+
+        if not _extraction_slots.acquire(blocking=False):
+            return JSONResponse(
+                {"success": False, "error": "Document extraction is busy. Try again shortly."},
+                status_code=503,
+            )
+        slot_acquired = True
+        upload = uploads[0]
+        data = await _read_upload_limited(upload)
+        result = await asyncio.to_thread(extract_upload, data, upload.filename or "")
+        return {
+            "success": True,
+            "text": result.text,
+            "file_type": result.file_type,
+            "page_count": result.page_count,
+            "method": result.method,
+            "warnings": result.warnings,
+        }
+    except ExtractionError as exc:
+        return JSONResponse(
+            {"success": False, "error": str(exc)},
+            status_code=exc.status_code,
+        )
+    finally:
+        if slot_acquired:
+            _extraction_slots.release()
+        await form.close()
+
+
 @app.get("/api/credits")
 def credits() -> dict:
     return {"searches_left": CachedBudgetClient().searches_left()}
@@ -119,21 +385,152 @@ def credits() -> dict:
 
 @app.post("/api/investigate")
 async def run_investigation(body: InvestigateRequest, request: Request):
+    session_id, is_new_session = _session_for_request(request)
     budget = min(body.budget, MAX_BUDGET)
     if PUBLIC and _take_run(_client_ip(request)) is None:
         return JSONResponse(
             {"error": f"Demo limit reached ({DAILY_LIMIT} investigations per day). "
                       "Run Touchstone locally for unlimited checks."}, status_code=429)
 
+    history_available = True
+    try:
+        reservation = _verification_history.reserve(session_id, body.request_id)
+    except Exception:
+        _logger.exception("Could not reserve verification history storage.")
+        history_available = False
+        reservation = HistoryReservation(secrets.token_urlsafe(32), "new")
+    if reservation.status == "processing":
+        return JSONResponse(
+            {"error": "This verification request is already being processed."},
+            status_code=409,
+        )
+    if reservation.status == "complete" and reservation.report is not None:
+        report = reservation.report["verification_result"]
+        created_at = reservation.report["created_at"]
+
+        async def replay():
+            for event in _history_replay_events(report, reservation.verification_id, created_at):
+                yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+            yield "data: {\"type\": \"done\"}\n\n"
+
+        response = StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        if is_new_session:
+            _set_session_cookie(response, request, session_id)
+        return response
+    run_generation = None
+    try:
+        run_generation = _career_contexts.start_run(session_id)
+    except Exception:
+        _logger.exception("Could not initialize the career context for this verification.")
     q: queue.Queue = queue.Queue()
 
     def worker() -> None:
+        claims: dict = {}
+        final_verdict: dict = {}
+        domain: dict | None = None
+        stats: dict | None = None
+        agent_activity: list[str] = []
+        agent_findings: list[dict[str, str]] = []
+        completed = False
         try:
             for ev in investigate(body.offer, body.sender, budget=budget, use_cache=True):
+                if ev.get("type") == "claims" and isinstance(ev.get("data"), dict):
+                    claims = ev["data"]
+                elif ev.get("type") == "domain" and isinstance(ev.get("data"), dict):
+                    domain = ev["data"]
+                elif ev.get("type") == "verdict" and isinstance(ev.get("data"), dict):
+                    final_verdict = ev["data"]
+                elif ev.get("type") == "stats" and isinstance(ev.get("data"), dict):
+                    stats = ev["data"]
+                elif ev.get("type") == "agent_done" and isinstance(ev.get("agent"), str):
+                    agent_activity.append(f"{ev['agent']} agent completed its investigation stage.")
+                    if isinstance(ev.get("text"), str) and ev["text"].strip():
+                        agent_findings.append({
+                            "agent": ev["agent"],
+                            "summary": sanitize_job_description(ev["text"][:6_000]),
+                        })
                 q.put(ev)
+            completed = True
+            if final_verdict:
+                context = None
+                if run_generation:
+                    try:
+                        context = _career_contexts.complete_run(
+                            session_id,
+                            run_generation,
+                            claims,
+                            final_verdict,
+                            verification_id=reservation.verification_id,
+                        )
+                    except Exception:
+                        _logger.exception("Could not save career context for completed verification.")
+                        q.put({
+                            "type": "warning",
+                            "agent": "system",
+                            "message": "Career chat access could not be saved, but the verification result will be available.",
+                        })
+                report = {
+                    "claims": claims,
+                    "verdict": final_verdict,
+                    "domain": domain,
+                    "stats": stats,
+                    "offer": sanitize_job_description(body.offer),
+                    "input_type": body.input_type,
+                    "agent_activity": agent_activity,
+                    "agent_findings": agent_findings,
+                }
+                if context:
+                    report["career_context"] = {
+                        "verification_id": context.verification_id,
+                        "company_name": context.company_name,
+                        "claimed_role": context.job_role,
+                        "expires_at": context.expires_at,
+                    }
+                try:
+                    if not history_available:
+                        raise RuntimeError("History storage could not be reserved.")
+                    created_at = _verification_history.complete(
+                        session_id,
+                        body.request_id,
+                        reservation.verification_id,
+                        report,
+                    )
+                    q.put({
+                        "type": "history_saved",
+                        "data": {
+                            "verification_id": reservation.verification_id,
+                            "created_at": created_at,
+                        },
+                    })
+                except Exception:
+                    _logger.exception("Could not save completed verification history.")
+                    if history_available:
+                        _fail_history_request(session_id, body.request_id)
+                    q.put({
+                        "type": "history_save_failed",
+                        "message": "Your verification completed, but it could not be saved to history. You can still review this result now.",
+                    })
+                if context:
+                    q.put({
+                        "type": "verification_context",
+                        "data": {
+                            "verification_id": context.verification_id,
+                            "company_name": context.company_name,
+                            "claimed_role": context.job_role,
+                            "expires_at": context.expires_at,
+                        },
+                    })
         except Exception as exc:  # surface any pipeline crash to the UI instead of hanging
+            if history_available:
+                _fail_history_request(session_id, body.request_id)
             q.put({"type": "error", "message": f"{type(exc).__name__}: {str(exc)[:300]}"})
         finally:
+            if history_available and (not completed or not final_verdict):
+                _fail_history_request(session_id, body.request_id)
             q.put(None)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -152,8 +549,183 @@ async def run_investigation(body: InvestigateRequest, request: Request):
                 continue  # internal, large, not needed by the UI
             yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    response = StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+    if is_new_session:
+        _set_session_cookie(response, request, session_id)
+    return response
+
+
+@app.get("/api/history")
+def list_verification_history(
+    request: Request,
+    response: Response,
+    search: str = Query("", max_length=120),
+    verdict: str | None = Query(None),
+    sort: Literal["newest", "oldest"] = "newest",
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=50),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    session_id = _history_session_id(request)
+    if verdict and verdict not in _HISTORY_VERDICTS:
+        raise HTTPException(422, "Choose one of the supported verification verdicts.")
+    items, total = _verification_history.list(
+        session_id,
+        search.strip(),
+        verdict,
+        sort,
+        offset,
+        limit,
+    )
+    return {
+        "items": items,
+        "total": total,
+        "total_saved": _verification_history.count(session_id),
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+@app.get("/api/history/{verification_id}")
+def get_verification_history(verification_id: str, request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    session_id = _history_session_id(request)
+    if not _HISTORY_ID_PATTERN.fullmatch(verification_id):
+        raise _history_not_found()
+    result = _verification_history.get(session_id, verification_id)
+    if result is None:
+        raise _history_not_found()
+    return result
+
+
+@app.get("/api/history/{verification_id}/download")
+def download_verification_history(verification_id: str, request: Request) -> Response:
+    session_id = _history_session_id(request)
+    if not _HISTORY_ID_PATTERN.fullmatch(verification_id):
+        raise _history_not_found()
+    result = _verification_history.get(session_id, verification_id)
+    if result is None:
+        raise _history_not_found()
+    pdf, filename = build_verification_pdf(result)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.delete("/api/history/{verification_id}")
+def delete_verification_history(verification_id: str, request: Request) -> dict:
+    _check_history_origin(request)
+    session_id = _history_session_id(request)
+    if not _HISTORY_ID_PATTERN.fullmatch(verification_id):
+        raise _history_not_found()
+    if not _verification_history.delete(session_id, verification_id):
+        raise _history_not_found()
+    return {"success": True}
+
+
+@app.delete("/api/history")
+def clear_verification_history(request: Request) -> dict:
+    _check_history_origin(request)
+    session_id = _history_session_id(request)
+    return {"success": True, "deleted": _verification_history.clear(session_id)}
+
+
+@app.post("/api/career/company-insights", response_model=None)
+@app.post("/api/career/exam-pattern", response_model=None)
+@app.post("/api/career/interview-questions", response_model=None)
+async def career_assistance(body: CareerRequest, request: Request) -> dict | JSONResponse:
+    session_id = request.cookies.get(_SESSION_COOKIE, "")
+    if not _SESSION_ID_PATTERN.fullmatch(session_id):
+        return JSONResponse(
+            {"success": False, "error": "Verify the opportunity in this browser session first."},
+            status_code=401,
+        )
+    module = request.url.path.rsplit("/", 1)[-1]
+    module_name = module
+    try:
+        context = _career_contexts.get(session_id, body.verification_id)
+        result = await asyncio.to_thread(generate_career_module, module_name, context)
+        try:
+            _career_contexts.get(session_id, body.verification_id)
+        except CareerError as exc:
+            raise CareerError(
+                "A new verification started while this request was running. Open career assistance for the latest result.",
+                409,
+            ) from exc
+        _verification_history.save_career_result(
+            session_id,
+            body.verification_id,
+            module_name,
+            result,
+        )
+        return result
+    except CareerError as exc:
+        return _career_error_response(exc)
+
+
+@app.get("/api/career/context", response_model=None)
+def get_career_context(request: Request) -> dict | JSONResponse:
+    session_id = request.cookies.get(_SESSION_COOKIE, "")
+    if not _SESSION_ID_PATTERN.fullmatch(session_id):
+        return JSONResponse(
+            {"success": False, "error": "No eligible verification context is available."},
+            status_code=401,
+        )
+    try:
+        context = _career_contexts.get_latest(session_id)
+        return {
+            "verification_id": context.verification_id,
+            "verdict": context.verdict,
+            "company_name": context.company_name,
+            "claimed_role": context.job_role,
+            "expires_at": context.expires_at,
+        }
+    except CareerError as exc:
+        return _career_error_response(exc)
+
+
+@app.post("/api/career/chat", response_model=None)
+async def career_chat(body: CareerChatRequest, request: Request) -> dict | JSONResponse:
+    session_id = request.cookies.get(_SESSION_COOKIE, "")
+    if not _SESSION_ID_PATTERN.fullmatch(session_id):
+        return JSONResponse(
+            {"success": False, "error": "Verify the opportunity in this browser session first."},
+            status_code=401,
+        )
+    try:
+        context = _career_contexts.get(session_id, body.verification_id)
+        history = [turn.model_dump() for turn in body.history]
+        result = await asyncio.to_thread(
+            generate_career_chat,
+            context,
+            body.question,
+            history,
+        )
+        try:
+            _career_contexts.get(session_id, body.verification_id)
+        except CareerError as exc:
+            raise CareerError(
+                "A new verification started while this request was running. Ask about the latest result.",
+                409,
+            ) from exc
+        _verification_history.save_career_result(
+            session_id,
+            body.verification_id,
+            "career-chat",
+            {"question": body.question, "response": result},
+        )
+        return result
+    except CareerError as exc:
+        return _career_error_response(exc)
 
 
 @app.get("/")
