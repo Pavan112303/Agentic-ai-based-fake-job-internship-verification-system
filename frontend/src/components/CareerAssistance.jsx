@@ -193,13 +193,19 @@ export function CareerAssistance({
                 event.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder={unlocked ? "Ask a question about this company or role…" : "Verify an opportunity to start asking questions…"}
+            placeholder={unlocked
+              ? "Ask a question about this company or role…"
+              : "Draft a question here; verify an opportunity before sending…"}
             maxLength={MAX_QUESTION_LENGTH}
             rows={2}
-            disabled={!unlocked || loading}
+            disabled={loading}
           />
           <div className="career-chat-form-footer">
-            <span>{question.length}/{MAX_QUESTION_LENGTH} · Press Enter to send, Shift+Enter for a new line</span>
+            <span>
+              {question.length}/{MAX_QUESTION_LENGTH} · {unlocked
+                ? "Press Enter to send, Shift+Enter for a new line"
+                : "You can draft a question now; sending unlocks after a likely legitimate verification."}
+            </span>
             <button className="btn btn-dark" type="submit" disabled={!unlocked || loading || !question.trim()}>
               {loading ? "Sending…" : "Send question"}
             </button>
