@@ -117,6 +117,18 @@ After a completed `LIKELY_LEGIT` result, users can ask the Career Assistant ques
 - Career Assistance credentials are optional for verification. Missing or invalid career keys affect only career requests.
 - Career LLM failures are logged with the provider, exception type and HTTP status (when available), without logging exception text or credentials.
 
+### 3.10 Optional website security and affiliation check
+
+Users may provide a public job-posting URL. HireGuard validates and normalizes it, uses the Public Suffix List to compare its registrable domain with sourced company domains, and makes one logical Google Safe Browsing API v5 check as part of the existing investigation. The check is not a fifth agent and does not add LLM or SerpApi searches. The live results, saved history and PDF report include the original check status, sourced listing evidence, domain-affiliation context and limitations. Viewing or downloading a saved report does not recheck the URL.
+
+- Set `GOOGLE_SAFE_BROWSING_API_KEY` to enable the optional check. Without it, the investigation continues and the website status is reported as unavailable.
+- Only public HTTP(S) URLs are eligible. Local/private IPs, local names, invalid URLs and URLs containing credentials or sensitive personal data are not sent to Google.
+- Do not submit private application links, authentication tokens or personal data. When sensitive values are detected, the submitted URL is not persisted in the report.
+- HireGuard does not directly fetch or open the submitted website. The four existing agents use their existing search evidence to assess company affiliation and whether a role appears in public search results.
+- A Safe Browsing threat match is a potential warning about the website and does not by itself prove a job offer is fraudulent. A clean result does not guarantee website safety or offer authenticity. A current threat match prevents a `LIKELY_LEGIT` result through a deterministic guardrail.
+- Recruitment-platform domains remain unverified unless sourced evidence links them from an official company page. Domain similarity is an indicator, not proof of impersonation; absence of a public listing is not a scam signal.
+- Google Safe Browsing's API is intended for non-commercial use; review Google's current terms and quotas before deployment.
+
 ## 4. How the System Works
 
 The user submits an offer and, if available, the sender's email address. The backend extracts claims, runs deterministic checks and sends the case information through the agent workflow.
@@ -177,6 +189,8 @@ The system compares the sender email domain with the official website domain dis
 | Agent framework | LangChain | LLM-powered agent workflows and tools |
 | LLM providers | Google Gemini or Groq | Claim extraction, agent reasoning and structured verdicts |
 | Search integration | SerpApi and `serpapi-search-tools` | Live search evidence |
+| Website security | Google Safe Browsing API v5 (optional) | Checks an explicitly supplied public job URL for reported threats |
+| URL/domain validation | Public Suffix List, `tldextract`, `idna` | Public URL validation and registrable-domain comparison |
 | Document extraction | PyMuPDF, Pillow, pytesseract and Tesseract OCR | PDF text extraction and local image OCR |
 | Upload handling | python-multipart | Multipart file uploads to FastAPI |
 | Configuration | python-dotenv | Loads environment variables from `.env` |
@@ -242,6 +256,7 @@ project-root/
 │   │   │   ├── Investigation.jsx
 │   │   │   ├── OfferForm.jsx
 │   │   │   ├── SerpPanel.jsx
+│   │   │   ├── WebsiteVerification.jsx
 │   │   │   └── Verdict.jsx
 │   │   ├── lib/
 │   │   │   ├── format.js
@@ -264,7 +279,9 @@ project-root/
 │   ├── preprocessing.py
 │   ├── prompts.py
 │   ├── schemas.py
+│   ├── safe_browsing.py
 │   ├── serp_client.py
+│   ├── website.py
 │   └── tools.py
 ├── .env.example
 ├── .gitignore
@@ -367,6 +384,7 @@ Create a `.env` file in the root directory:
 
 ```env
 SERPAPI_API_KEY=your_serpapi_api_key
+GOOGLE_SAFE_BROWSING_API_KEY=
 
 LLM_PROVIDER=gemini
 GOOGLE_API_KEY=your_google_ai_studio_api_key
@@ -391,6 +409,7 @@ CAREER_CACHE_TTL_SECONDS=86400
 | Variable | Required? | Description |
 |---|---|---|
 | `SERPAPI_API_KEY` | Yes | Enables live search through SerpApi. |
+| `GOOGLE_SAFE_BROWSING_API_KEY` | Optional | Enables one Google Safe Browsing API v5 lookup for a supplied public website URL. When unset or unavailable, verification continues without a clean result. |
 | `LLM_PROVIDER` | Yes | Selects `gemini` or `groq`; defaults to `gemini`. |
 | `GOOGLE_API_KEY` | Required for Gemini | Google AI Studio API key. `GEMINI_API_KEY` is also accepted by the backend. |
 | `GEMINI_MODEL` | For Gemini | Model name; the source default is `gemini-3.5-flash-lite`. |
@@ -691,6 +710,8 @@ The existing `/api/career/company-insights`, `/api/career/exam-pattern` and `/ap
 - Keep API keys in `.env` and never commit them to a public repository.
 - Career Assistance keys are separate from verification keys and are never exposed to the frontend. The session cookie binds temporary context; it is not user authentication.
 - Treat all uploaded content and extracted text as untrusted offer evidence. The application does not execute PDF scripts or attachments, open extracted URLs, or persist uploaded files.
+- The optional Safe Browsing check sends eligible public URLs to Google. Sensitive/private URLs are skipped and are not saved as submitted URLs. Do not enter private application links or credentials.
+- Google Safe Browsing results are advisories: threat matches are potential website warnings, clean results are not guarantees, and the feature is subject to Google's terms and quotas.
 - Treat job-offer text, search results, links and external pages as untrusted input.
 - Review the source links in the evidence ledger rather than relying only on the generated summary.
 - Verify the company using contact details obtained independently from its official website.
@@ -704,6 +725,8 @@ The existing `/api/career/company-insights`, `/api/career/exam-pattern` and `/ap
 
 - New, small or lesser-known companies may have limited online information, leading to `NOT_ENOUGH_EVIDENCE`.
 - Search results can be incomplete, outdated or inaccurate.
+- Google Safe Browsing may be unconfigured, rate-limited or unavailable; a failed check is shown as unavailable, never as clean. Its non-commercial-use terms may not fit every deployment.
+- Website affiliation and public-listing conclusions depend on sourced search results and can be inconclusive. The application does not directly fetch or inspect the submitted page.
 - LLM providers may apply rate limits or experience temporary service failures.
 - A search result or domain match cannot independently prove that a recruiter or offer is genuine.
 - The project has no general application database or user authentication system. Its dedicated SQLite file stores only the latest sanitized eligible career context per browser session; contexts expire after two hours, while career/search result caches clear on backend restart.
@@ -782,6 +805,13 @@ The FastAPI server serves the generated files from `frontend/dist`.
 - Wait for the provider's rate limit window to reset.
 - Consider switching between Gemini and Groq by updating `LLM_PROVIDER` and configuring the corresponding API key.
 - Restart the backend after changing environment variables.
+
+### Problem: Career Assistant returns HTTP 503
+
+- The Career Assistant uses `CAREER_LLM_PROVIDER`, `CAREER_LLM_MODEL` and its matching career-specific key (`CAREER_GEMINI_API_KEY` or `CAREER_GROQ_API_KEY`); it does not fall back to the verification key.
+- Temporary upstream 500/502/503/504 errors are retried once with a short delay. If the provider remains unavailable, wait briefly and retry the question.
+- Check that the selected model is enabled for the career API account and that the provider service/quota is available. A Gemini warning that its sampling defaults ignore `temperature` is informational; it does not cause an HTTP 503.
+- Do not paste API keys into logs, screenshots or chat. Restart Uvicorn after changing `.env`.
 
 ### Problem: Search returns no evidence
 

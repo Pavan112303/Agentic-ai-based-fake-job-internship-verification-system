@@ -28,6 +28,8 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from .website import registrable_domain
+
 NAVY = colors.HexColor("#10243A")
 TEAL = colors.HexColor("#20BFA9")
 INK = colors.HexColor("#182B3A")
@@ -192,8 +194,24 @@ def _add_source(story: list, title: str, url: str, styles: dict[str, ParagraphSt
 
 def _sources_from_report(report: dict[str, Any]) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
+    website = report.get("website_verification") or {}
+    blocked_domain = (
+        website.get("submitted_domain")
+        if website.get("security_status") == "THREAT_DETECTED"
+        else None
+    )
+
+    def safe_source(value: Any) -> str | None:
+        valid = _valid_http_url(value)
+        if not valid or not blocked_domain:
+            return valid
+        hostname = urlsplit(valid).hostname or ""
+        if registrable_domain(hostname) == blocked_domain:
+            return None
+        return valid
+
     verdict = report.get("verdict") or {}
-    official = _valid_http_url(verdict.get("official_website"))
+    official = safe_source(verdict.get("official_website"))
     if official:
         entries.append(("Official website", official))
     for check in verdict.get("claim_checks") or []:
@@ -201,15 +219,18 @@ def _sources_from_report(report: dict[str, Any]) -> list[tuple[str, str]]:
             continue
         title = str(check.get("claim") or "Evidence source")
         for url in check.get("sources") or []:
-            if valid := _valid_http_url(url):
+            if valid := safe_source(url):
                 entries.append((title, valid))
     for finding in report.get("agent_findings") or []:
         if not isinstance(finding, dict):
             continue
         agent = str(finding.get("agent") or "Agent")
         for raw_url in re.findall(r"https?://[^\s<>()]+", str(finding.get("summary") or "")):
-            if valid := _valid_http_url(raw_url.rstrip(".,;:!?]}")):
+            if valid := safe_source(raw_url.rstrip(".,;:!?]}")):
                 entries.append((f"{agent} agent finding", valid))
+    for url in website.get("source_references") or []:
+        if valid := safe_source(url):
+            entries.append(("Website investigation source", valid))
     return list(dict.fromkeys(entries))
 
 
@@ -361,7 +382,46 @@ def build_verification_pdf(record: dict[str, Any]) -> tuple[bytes, str]:
             _add_field(story, "Evidence", check.get("evidence"), styles)
     domain = report.get("domain")
     if domain:
+        if domain.get("sender_email_status") == "NOT_PROVIDED":
+            _add_field(story, "Recruiter email", "Not provided", styles)
         _add_field(story, "Email domain check", domain, styles)
+
+    website = report.get("website_verification")
+    if isinstance(website, dict) and website.get("security_status") != "NOT_PROVIDED":
+        _add_section(story, "Optional Website Verification", styles)
+        _add_field(story, "Submitted domain", website.get("submitted_domain"), styles)
+        _add_field(story, "URL validation status", website.get("url_validation_status"), styles)
+        _add_field(story, "Google Safe Browsing status", website.get("security_status"), styles)
+        _add_field(story, "Google Safe Browsing API requests", website.get("safe_browsing_api_requests"), styles)
+        _add_field(story, "Threat categories", website.get("threat_types"), styles)
+        if website.get("security_status") == "THREAT_DETECTED":
+            _add_field(
+                story,
+                "Google advisory",
+                "Potential security warning for the website; this alone does not establish that the recruitment offer is fraudulent. Advisory provided by Google.",
+                styles,
+            )
+        elif website.get("security_status") == "NO_KNOWN_THREAT":
+            _add_field(
+                story,
+                "Google advisory",
+                "No known threat was reported at the original check time. This does not guarantee website safety or authenticity.",
+                styles,
+            )
+        _add_field(story, "Company affiliation", website.get("affiliation_status"), styles)
+        _add_field(story, "Official domains found", website.get("official_domains"), styles)
+        _add_field(story, "Listing verification", website.get("listing_verification_status"), styles)
+        _add_field(story, "Listing evidence", website.get("listing_evidence"), styles)
+        _add_bullets(story, "Supporting evidence", website.get("supporting_evidence"), styles)
+        _add_bullets(story, "Conflicting evidence", website.get("contradictory_evidence"), styles)
+        _add_bullets(story, "Lookalike indicators", website.get("lookalike_indicators"), styles)
+        _add_bullets(story, "Limitations", website.get("limitations"), styles)
+        _add_field(story, "Checked at", website.get("checked_at"), styles)
+        story.append(Paragraph(
+            "Historical snapshot: this report uses the website evidence saved during the original investigation. "
+            "Opening or downloading the report does not recheck the website.",
+            styles["small"],
+        ))
 
     agent_findings = report.get("agent_findings") or []
     for agent_name, section_title in (

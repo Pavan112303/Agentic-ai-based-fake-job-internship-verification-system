@@ -73,6 +73,7 @@ export function Footer({ onPageChange = () => {} }) {
             <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer">cybercrime.gov.in</a>
             {" "}or call <b>1930</b>.
           </p>
+          <p className="muted">Optional public website checks use Google Safe Browsing. A clean result is not a guarantee.</p>
           <p className="muted">Search powered by SerpApi · © {new Date().getFullYear()} HireGuard AI</p>
         </div>
       </div>

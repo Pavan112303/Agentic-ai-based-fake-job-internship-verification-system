@@ -10,6 +10,7 @@ import { InvestigationPanel } from "./components/Investigation.jsx";
 import { OfferForm } from "./components/OfferForm.jsx";
 import { SerpPanel } from "./components/SerpPanel.jsx";
 import { Metrics, VerdictReveal } from "./components/Verdict.jsx";
+import { WebsiteVerification } from "./components/WebsiteVerification.jsx";
 import { useInvestigation } from "./lib/useInvestigation.js";
 import { Icon } from "./components/Icons.jsx";
 
@@ -20,6 +21,7 @@ export default function App() {
   });
   const [offer, setOffer] = useState("");
   const [sender, setSender] = useState("");
+  const [websiteUrl, setWebsiteUrl] = useState("");
   const [budget, setBudget] = useState(12);
   const [page, setPage] = useState("home");
   const { state, run, careerContext, careerContextError } = useInvestigation();
@@ -61,9 +63,9 @@ export default function App() {
   };
   const goToCheck = () => checkRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   const goToHow = () => panelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  const investigate = (inputType) => {
+  const investigate = (inputType, submittedWebsiteUrl) => {
     panelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    run({ offer: offer.trim(), sender: sender.trim(), budget, inputType });
+    run({ offer: offer.trim(), sender: sender.trim(), websiteUrl: submittedWebsiteUrl, budget, inputType });
   };
 
   let note = "";
@@ -78,7 +80,7 @@ export default function App() {
     note = `Public demo: ${config.daily_limit} investigations per day.`;
   }
 
-  const { verdict, stats, domain } = state;
+  const { verdict, stats, domain, websiteVerification } = state;
   return (
     <MotionConfig reducedMotion="user">
       <TopBar page={page} onPageChange={setPage} />
@@ -92,6 +94,7 @@ export default function App() {
             <OfferForm
               offer={offer} setOffer={setOffer}
               sender={sender} setSender={setSender}
+              websiteUrl={websiteUrl} setWebsiteUrl={setWebsiteUrl}
               budget={budget} setBudget={setBudget} maxBudget={config.max_budget}
               maxUploadBytes={config.max_upload_bytes}
               maxPdfPages={config.max_pdf_pages}
@@ -126,6 +129,7 @@ export default function App() {
                   </a>
                 )}
                 <VerdictReveal verdict={verdict} />
+                <WebsiteVerification data={websiteVerification} />
                 <Metrics verdict={verdict} stats={stats} domain={domain} />
                 <EvidenceLedger checks={verdict.claim_checks || []} />
                 <Flags red={verdict.red_flags} green={verdict.green_flags} />

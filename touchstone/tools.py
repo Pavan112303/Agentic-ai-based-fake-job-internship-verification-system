@@ -30,6 +30,7 @@ from serpapi_search_tools import (
 )
 
 from .serp_client import CachedBudgetClient
+from .website import registrable_domain as _psl_registrable_domain
 
 INDIA = {"hl": "en", "gl": "in"}
 # The package's compact mode re-renders results with mistune, which crashes on any result
@@ -42,17 +43,11 @@ FREE_EMAIL_PROVIDERS = {
     "live.com", "rediffmail.com", "protonmail.com", "proton.me", "icloud.com", "aol.com",
     "zoho.com", "yandex.com", "mail.com", "gmx.com",
 }
-MULTI_PART_SUFFIXES = ("co.in", "org.in", "net.in", "gov.in", "ac.in", "co.uk", "com.au")
-
-
 def registrable_domain(host: str) -> str:
     host = host.lower().strip().strip(".")
     if host.startswith("www."):
         host = host[4:]
-    parts = host.split(".")
-    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_PART_SUFFIXES:
-        return ".".join(parts[-3:])
-    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+    return _psl_registrable_domain(host) or host
 
 
 def domain_report(sender_email: str, official_website: str) -> dict:
@@ -86,7 +81,13 @@ def domain_report(sender_email: str, official_website: str) -> dict:
         else:
             status = "DIFFERENT"
             detail = f"Sender domain {s_reg} is unrelated to the official domain {o_reg}."
-    return {"status": status, "sender_domain": s_reg, "official_domain": o_reg, "detail": detail}
+    return {
+        "status": status,
+        "sender_domain": s_reg,
+        "official_domain": o_reg,
+        "sender_email_status": "PROVIDED" if sender_email.strip() else "NOT_PROVIDED",
+        "detail": detail,
+    }
 
 
 MONEY_PATTERNS = [

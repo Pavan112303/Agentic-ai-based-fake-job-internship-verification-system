@@ -89,7 +89,13 @@ export function Metrics({ verdict, stats, domain }) {
     { key: "live", label: "live SerpApi searches", value: stats?.live_searches ?? 0, suffix: stats ? ` / ${stats.budget}` : "" },
     { key: "cache", label: "cached searches reused", value: stats?.cache_hits ?? 0 },
     { key: "claims", label: "claims checked", value: (verdict.claim_checks || []).length },
-    { key: "domain", label: "email domain check", text: domain ? domain.status.replace(/_/g, " ").toLowerCase() : "not checked" },
+    {
+      key: "domain",
+      label: domain?.sender_email_status === "NOT_PROVIDED" ? "recruiter email" : "email domain check",
+      text: domain?.sender_email_status === "NOT_PROVIDED"
+        ? "not provided"
+        : domain ? domain.status.replace(/_/g, " ").toLowerCase() : "not checked",
+    },
   ];
   return (
     <motion.div className="metrics" variants={list} initial="hidden" animate="show">

@@ -1287,45 +1287,65 @@ def _invoke_structured(
     options: dict[str, Any] = {}
     if settings["provider"] == "groq":
         options["method"] = "json_schema"
-    try:
-        llm = _make_llm(settings)
-        response = llm.with_structured_output(schema, **options).invoke([
-            ("system", system_prompt),
-            ("human", json.dumps(payload, ensure_ascii=False)),
-        ])
-    except Exception as exc:
-        status_code = _exception_status(exc)
-        _LOGGER.warning(
-            "Career LLM request failed (provider=%s, exception=%s, status=%s)",
-            settings["provider"],
-            type(exc).__name__,
-            status_code,
-        )
-        if status_code == 429 or "429" in str(exc):
+    for attempt in range(2):
+        try:
+            llm = _make_llm(settings)
+            response = llm.with_structured_output(schema, **options).invoke([
+                ("system", system_prompt),
+                ("human", json.dumps(payload, ensure_ascii=False)),
+            ])
+            break
+        except Exception as exc:
+            status_code = _exception_status(exc)
+            retry_after = _exception_retry_after(exc)
+            if attempt == 0 and status_code in {500, 502, 503, 504} and (
+                retry_after is None or retry_after <= 3
+            ):
+                _LOGGER.info(
+                    "Career LLM provider temporarily unavailable (provider=%s, status=%s); retrying once.",
+                    settings["provider"],
+                    status_code,
+                )
+                time.sleep(retry_after or 1)
+                continue
+            _LOGGER.warning(
+                "Career LLM request failed (provider=%s, exception=%s, status=%s)",
+                settings["provider"],
+                type(exc).__name__,
+                status_code,
+            )
+            if status_code == 429 or "429" in str(exc):
+                raise CareerError(
+                    "Career assistance is rate-limited. Please try again later.",
+                    429,
+                    retry_after,
+                ) from exc
+            if status_code in {401, 403}:
+                raise CareerConfigError(
+                    "Career LLM credentials were rejected. Check the key for CAREER_LLM_PROVIDER."
+                ) from exc
+            if type(exc).__name__ == "GoogleModelNotFoundError":
+                raise CareerConfigError(
+                    "The configured Gemini model was not found for the career account. "
+                    "Set CAREER_LLM_MODEL to a model available to CAREER_GEMINI_API_KEY."
+                ) from exc
+            if type(exc).__name__ == "GoogleInvalidRequestError":
+                raise CareerError(
+                    "Gemini rejected the career response schema or request. Check backend logs and retry.",
+                    502,
+                ) from exc
+            if status_code in {500, 502, 503, 504}:
+                raise CareerError(
+                    "Career AI provider is temporarily unavailable. Please try again shortly; "
+                    "your verification result is not affected.",
+                    503,
+                    retry_after,
+                ) from exc
             raise CareerError(
-                "Career assistance is rate-limited. Please try again later.",
-                429,
-                _exception_retry_after(exc),
+                "Career AI provider request failed. Check backend logs and the career provider/model settings; "
+                "your job verification result is not affected.",
+                503,
             ) from exc
-        if status_code in {401, 403}:
-            raise CareerConfigError(
-                "Career LLM credentials were rejected. Check the key for CAREER_LLM_PROVIDER."
-            ) from exc
-        if type(exc).__name__ == "GoogleModelNotFoundError":
-            raise CareerConfigError(
-                "The configured Gemini model was not found for the career account. "
-                "Set CAREER_LLM_MODEL to a model available to CAREER_GEMINI_API_KEY."
-            ) from exc
-        if type(exc).__name__ == "GoogleInvalidRequestError":
-            raise CareerError(
-                "Gemini rejected the career response schema or request. Check backend logs and retry.",
-                502,
-            ) from exc
-        raise CareerError(
-            "Career AI provider request failed. Check backend logs and the career provider/model settings; "
-            "your job verification result is not affected.",
-            503,
-        ) from exc
     try:
         return response if isinstance(response, schema) else schema.model_validate(response)
     except Exception as exc:

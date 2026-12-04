@@ -424,6 +424,59 @@ class CareerServiceTests(unittest.TestCase):
         self.assertIn("exception=RuntimeError", captured.output[0])
         self.assertNotIn("private-api-token", captured.output[0])
 
+    def test_llm_retries_once_after_transient_provider_unavailability(self) -> None:
+        class FlakyStructuredLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def with_structured_output(self, schema, **options):
+                self.schema = schema
+                return self
+
+            def invoke(self, messages):
+                self.calls += 1
+                if self.calls == 1:
+                    raise career.CareerError("temporary provider error", 503)
+                return self.schema()
+
+        llm = FlakyStructuredLLM()
+        with (
+            patch.object(career, "_make_llm", return_value=llm),
+            patch.object(career.time, "sleep") as sleep,
+        ):
+            result = career._invoke_structured(
+                {"provider": "gemini"},
+                career.CompanyInsightsDraft,
+                "prompt",
+                {},
+            )
+
+        self.assertIsInstance(result, career.CompanyInsightsDraft)
+        self.assertEqual(llm.calls, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_persistent_provider_503_returns_actionable_temporary_error(self) -> None:
+        class UnavailableLLM:
+            def with_structured_output(self, schema, **options):
+                return self
+
+            def invoke(self, messages):
+                raise career.CareerError("provider unavailable", 503)
+
+        with (
+            patch.object(career, "_make_llm", return_value=UnavailableLLM()),
+            patch.object(career.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(career.CareerError, "temporarily unavailable") as caught:
+                career._invoke_structured(
+                    {"provider": "gemini"},
+                    career.CompanyInsightsDraft,
+                    "prompt",
+                    {},
+                )
+
+        self.assertEqual(caught.exception.status_code, 503)
+
     def test_missing_gemini_model_returns_actionable_configuration_error(self) -> None:
         class GoogleModelNotFoundError(Exception):
             pass

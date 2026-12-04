@@ -1,6 +1,6 @@
 import unittest
 
-from touchstone.reports import build_verification_pdf
+from touchstone.reports import _sources_from_report, build_verification_pdf
 
 
 class VerificationPdfTests(unittest.TestCase):
@@ -69,6 +69,35 @@ class VerificationPdfTests(unittest.TestCase):
         _, filename = build_verification_pdf(record)
 
         self.assertEqual(filename, "HireGuard_A_B_Company_Role_With_chars_2026-12-03.pdf")
+
+    def test_threatened_submitted_domain_is_never_added_as_a_clickable_source(self):
+        report = {
+            "website_verification": {
+                "security_status": "THREAT_DETECTED",
+                "submitted_domain": "phish.com",
+                "source_references": [
+                    "https://phish.com/jobs/123",
+                    "https://news.example.org/report",
+                ],
+            },
+            "verdict": {
+                "official_website": "https://phish.com/",
+                "claim_checks": [{
+                    "claim": "Listing",
+                    "sources": ["https://phish.com/jobs/123", "https://news.example.org/report"],
+                }],
+            },
+            "agent_findings": [{
+                "agent": "Investigator",
+                "summary": "Potential listing: https://phish.com/jobs/123",
+            }],
+        }
+
+        sources = _sources_from_report(report)
+
+        self.assertNotIn("https://phish.com/jobs/123", [url for _, url in sources])
+        self.assertNotIn("https://phish.com/", [url for _, url in sources])
+        self.assertIn("https://news.example.org/report", [url for _, url in sources])
 
 
 if __name__ == "__main__":

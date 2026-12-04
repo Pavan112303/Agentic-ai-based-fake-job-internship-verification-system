@@ -181,6 +181,7 @@ app.add_middleware(
 class InvestigateRequest(BaseModel):
     offer: str = Field(min_length=20, max_length=8000)
     sender: str = Field("", max_length=200)
+    website_url: str | None = None
     budget: int = Field(12, ge=4, le=16)
     input_type: Literal["text", "image", "pdf"] = "text"
     request_id: str = Field(default_factory=lambda: secrets.token_urlsafe(24), min_length=16, max_length=64)
@@ -254,6 +255,7 @@ def _history_replay_events(report: dict, verification_id: str, created_at: str):
     for event_type, key in (
         ("claims", "claims"),
         ("domain", "domain"),
+        ("website_verification", "website_verification"),
         ("verdict", "verdict"),
         ("stats", "stats"),
     ):
@@ -432,16 +434,25 @@ async def run_investigation(body: InvestigateRequest, request: Request):
         claims: dict = {}
         final_verdict: dict = {}
         domain: dict | None = None
+        website_verification: dict | None = None
         stats: dict | None = None
         agent_activity: list[str] = []
         agent_findings: list[dict[str, str]] = []
         completed = False
         try:
-            for ev in investigate(body.offer, body.sender, budget=budget, use_cache=True):
+            for ev in investigate(
+                body.offer,
+                body.sender,
+                budget=budget,
+                use_cache=True,
+                website_url=body.website_url,
+            ):
                 if ev.get("type") == "claims" and isinstance(ev.get("data"), dict):
                     claims = ev["data"]
                 elif ev.get("type") == "domain" and isinstance(ev.get("data"), dict):
                     domain = ev["data"]
+                elif ev.get("type") == "website_verification" and isinstance(ev.get("data"), dict):
+                    website_verification = ev["data"]
                 elif ev.get("type") == "verdict" and isinstance(ev.get("data"), dict):
                     final_verdict = ev["data"]
                 elif ev.get("type") == "stats" and isinstance(ev.get("data"), dict):
@@ -477,6 +488,7 @@ async def run_investigation(body: InvestigateRequest, request: Request):
                     "claims": claims,
                     "verdict": final_verdict,
                     "domain": domain,
+                    "website_verification": website_verification,
                     "stats": stats,
                     "offer": sanitize_job_description(body.offer),
                     "input_type": body.input_type,

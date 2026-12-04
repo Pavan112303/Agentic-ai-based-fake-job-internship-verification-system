@@ -5,7 +5,10 @@ import { ease } from "../lib/motion.js";
 import { EngineIcon, Icon } from "./Icons.jsx";
 
 export const InvestigationPanel = forwardRef(function InvestigationPanel({ state }, ref) {
-  const { status, stage, rows, searches } = state;
+  const { status, stage, rows, searches, stats, websiteVerification } = state;
+  const safeBrowsingRequests = websiteVerification?.safe_browsing_api_requests
+    ?? stats?.safe_browsing_requests
+    ?? null;
   return (
     <motion.aside className="card panel-card" id="how" ref={ref}
       initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, ease, delay: 0.4 }}>
@@ -17,7 +20,13 @@ export const InvestigationPanel = forwardRef(function InvestigationPanel({ state
         <StatusPill status={status} />
       </div>
       <Pipeline stage={stage} />
-      <LiveTrace rows={rows} searches={searches} status={status} />
+      <LiveTrace
+        rows={rows}
+        searches={searches}
+        safeBrowsingRequests={safeBrowsingRequests}
+        hasWebsiteCheck={websiteVerification?.url_validation_status !== "NOT_PROVIDED"}
+        status={status}
+      />
     </motion.aside>
   );
 });
@@ -83,7 +92,7 @@ function Pipeline({ stage }) {
   );
 }
 
-function LiveTrace({ rows, searches, status }) {
+function LiveTrace({ rows, searches, safeBrowsingRequests, hasWebsiteCheck, status }) {
   const box = useRef(null);
   useEffect(() => {
     const el = box.current;
@@ -101,6 +110,15 @@ function LiveTrace({ rows, searches, status }) {
           </motion.span>
           SerpApi search{searches === 1 ? "" : "es"}
         </span>
+        {hasWebsiteCheck && safeBrowsingRequests !== null && (
+          <span className="trace-count trace-count-safe">
+            <Icon name="google" size={13} />
+            <motion.span key={safeBrowsingRequests} initial={{ y: -8, opacity: 0 }} animate={{ y: 0, opacity: 1 }} className="trace-num">
+              {safeBrowsingRequests}
+            </motion.span>
+            Safe Browsing API request{safeBrowsingRequests === 1 ? "" : "s"}
+          </span>
+        )}
       </div>
       <div className="trace-body" ref={box} aria-live="polite">
         {rows.length === 0 ? (
@@ -150,6 +168,12 @@ function TraceRow({ row }) {
       return (
         <motion.div {...enter} className="trow trow-rule">
           <span className="agent-badge a-rule">Rule check</span> {row.text}
+        </motion.div>
+      );
+    case "website":
+      return (
+        <motion.div {...enter} className="trow trow-rule">
+          <span className="agent-badge a-rule"><Icon name="google" size={12} /> Website</span> {row.text}
         </motion.div>
       );
     default:

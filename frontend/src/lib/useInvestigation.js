@@ -5,7 +5,8 @@ import { STAGE_AGENT, TOOL_ENGINE, callDetail, cleanPreview } from "./format.js"
 const initial = {
   runId: 0, status: "idle", stage: 0, rows: [], searches: 0,
   verdict: null, claims: null, verificationId: null, verificationExpiresAt: null,
-  stats: null, domain: null, error: null, historyId: null, historySaveError: null,
+  stats: null, domain: null, websiteVerification: null, error: null,
+  historyId: null, historySaveError: null,
 };
 
 const PERSISTED_STATE_KEY = "hireguard.eligible-verification.v1";
@@ -51,6 +52,7 @@ function restorePersistedVerification() {
       verificationExpiresAt: saved.verificationExpiresAt,
       stats: saved.stats || null,
       domain: saved.domain || null,
+      websiteVerification: saved.websiteVerification || null,
     };
   } catch {
     console.warn("Unable to restore the saved verification state.");
@@ -81,6 +83,17 @@ function applyEvent(state, ev) {
       return { ...state, rows: addRow(state, { kind: "result", text: cleanPreview(ev.preview) }) };
     case "warning":
       return { ...state, rows: addRow(state, { kind: "warn", agent: ev.agent, text: ev.message }) };
+    case "website_activity":
+      return { ...state, rows: addRow(state, { kind: "website", text: ev.message }) };
+    case "website_verification":
+      return {
+        ...state,
+        websiteVerification: ev.data,
+        rows: addRow(state, {
+          kind: "rule",
+          text: `Website check: ${ev.data?.security_status || "unknown"}; listing: ${ev.data?.listing_verification_status || "not checked"}.`,
+        }),
+      };
     case "error":
       return { ...state, error: ev.message, rows: addRow(state, { kind: "error", agent: "system", text: ev.message }) };
     case "domain":
@@ -168,7 +181,7 @@ export function useInvestigation() {
     };
   }, []);
 
-  const run = useCallback(async ({ offer, sender, budget, inputType = "text" }) => {
+  const run = useCallback(async ({ offer, sender, websiteUrl = "", budget, inputType = "text" }) => {
     if (busy.current) return;
     busy.current = true;
     contextRestore.current?.abort();
@@ -189,6 +202,7 @@ export function useInvestigation() {
         body: JSON.stringify({
           offer,
           sender,
+          website_url: websiteUrl,
           budget,
           input_type: inputType,
           request_id: requestId,
@@ -238,6 +252,7 @@ export function useInvestigation() {
         verificationExpiresAt: state.verificationExpiresAt,
         stats: state.stats,
         domain: state.domain,
+        websiteVerification: state.websiteVerification,
       }));
     } catch {
       console.warn("Unable to save the eligible verification state for this browser tab.");

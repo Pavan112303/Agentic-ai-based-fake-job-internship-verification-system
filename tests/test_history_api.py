@@ -23,6 +23,15 @@ def events():
         },
         {"type": "domain", "data": {"status": "MATCH", "detail": "Official domain matched"}},
         {
+            "type": "website_verification",
+            "data": {
+                "submitted_domain": "acme.org",
+                "security_status": "NO_KNOWN_THREAT",
+                "safe_browsing_api_requests": 1,
+                "source_references": ["https://acme.org/careers"],
+            },
+        },
+        {
             "type": "verdict",
             "data": {
                 "verdict": "SUSPICIOUS",
@@ -44,7 +53,10 @@ def events():
             "agent": "Skeptic",
             "text": "The recruiter email recruiter@acme.example needs independent confirmation.",
         },
-        {"type": "stats", "data": {"live_searches": 1, "cache_hits": 0, "budget": 4, "search_log": []}},
+        {"type": "stats", "data": {
+            "live_searches": 1, "cache_hits": 0, "budget": 4, "search_log": [],
+            "safe_browsing_requests": 1,
+        }},
     ])
 
 
@@ -67,6 +79,7 @@ class VerificationHistoryApiTests(unittest.TestCase):
         body = {
             "offer": "A software internship offer with enough content to verify.",
             "sender": "",
+            "website_url": "https://careers.acme.org/jobs/intern",
             "budget": 4,
             "input_type": "image",
             "request_id": "idempotency-key-123456",
@@ -74,6 +87,7 @@ class VerificationHistoryApiTests(unittest.TestCase):
         with patch("server.investigate", side_effect=lambda *args, **kwargs: events()) as investigate:
             response = self.client.post("/api/investigate", json=body)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(investigate.call_args.kwargs["website_url"], body["website_url"])
         event = next(
             json.loads(line[6:])
             for line in response.text.splitlines()
@@ -97,10 +111,15 @@ class VerificationHistoryApiTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(investigate.call_count, 1)
         self.assertIn('"history_saved"', second.text)
+        self.assertIn('"type": "website_verification"', second.text)
         detail = self.client.get(f"/api/history/{verification_id}")
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.json()["verdict"], "SUSPICIOUS")
         self.assertEqual(detail.json()["input_type"], "image")
+        self.assertEqual(
+            detail.json()["verification_result"]["website_verification"]["security_status"],
+            "NO_KNOWN_THREAT",
+        )
         findings = detail.json()["verification_result"]["agent_findings"]
         self.assertEqual([finding["agent"] for finding in findings], ["Investigator", "Skeptic"])
         self.assertIn("https://acme.example/jobs", findings[0]["summary"])

@@ -5,6 +5,7 @@ import { Icon } from "./Icons.jsx";
 import { NextSteps } from "./Actions.jsx";
 import { SerpPanel } from "./SerpPanel.jsx";
 import { Metrics, VerdictReveal } from "./Verdict.jsx";
+import { WebsiteVerification } from "./WebsiteVerification.jsx";
 
 const PAGE_SIZE = 20;
 const VERDICT_VALUES = ["LIKELY_LEGIT", "SUSPICIOUS", "LIKELY_SCAM", "NOT_ENOUGH_EVIDENCE"];
@@ -356,6 +357,9 @@ function SavedVerificationDetail({ apiBase, verificationId, onBack }) {
           {claims.office_address && <div><dt>Location</dt><dd>{claims.office_address}</dd></div>}
           {claims.stipend_or_salary && <div><dt>Salary / stipend</dt><dd>{claims.stipend_or_salary}</dd></div>}
           {claims.sender_email && <div><dt>Recruiter email</dt><dd>{claims.sender_email}</dd></div>}
+          {!claims.sender_email && report.domain?.sender_email_status === "NOT_PROVIDED" && (
+            <div><dt>Recruiter email</dt><dd>Not provided</dd></div>
+          )}
         </dl>
         {report.offer && (
           <details>
@@ -365,6 +369,7 @@ function SavedVerificationDetail({ apiBase, verificationId, onBack }) {
         )}
       </section>
       <VerdictReveal verdict={verdict} />
+      <WebsiteVerification data={report.website_verification} historical />
       <Metrics verdict={verdict} stats={report.stats} domain={report.domain} />
       <EvidenceLedger checks={verdict.claim_checks || []} />
       <Flags red={verdict.red_flags || []} green={verdict.green_flags || []} />

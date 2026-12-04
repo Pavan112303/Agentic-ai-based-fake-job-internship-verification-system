@@ -12,6 +12,9 @@ class ExtractedClaims(BaseModel):
     claimed_role: Optional[str] = Field(None, description="Job or internship title offered")
     hr_name: Optional[str] = Field(None, description="Name of the recruiter / HR person")
     sender_email: Optional[str] = Field(None, description="Email address the offer came from")
+    website_urls: list[str] = Field(
+        default_factory=list,
+        description="URLs claimed in the offer; do not treat them as independently verified")
     phone_or_whatsapp: list[str] = Field(default_factory=list)
     office_address: Optional[str] = Field(None, description="Office / reporting address mentioned")
     website_mentioned: Optional[str] = None

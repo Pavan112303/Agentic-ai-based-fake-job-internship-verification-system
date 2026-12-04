@@ -3,6 +3,46 @@ import { useEffect, useRef, useState } from "react";
 import { ease } from "../lib/motion.js";
 import { Icon } from "./Icons.jsx";
 
+function validateWebsiteUrl(value) {
+  const raw = value.trim();
+  if (!raw) return "";
+  if (raw.length > 2048) return "Keep the website URL under 2,048 characters.";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "Enter a valid public HTTP or HTTPS website URL.";
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    return "Use a public HTTP or HTTPS URL without embedded login credentials.";
+  }
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (
+    ["localhost", "local", "internal", "test", "example", "invalid", "onion", "lan", "home"]
+      .some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))
+  ) {
+    return "Enter a public website, not a local or private-network address.";
+  }
+  const octets = hostname.split(".");
+  if (octets.length === 4 && octets.every((part) => /^\d+$/.test(part))) {
+    const [a, b, c] = octets.map(Number);
+    if (
+      octets.some((part) => Number(part) > 255)
+      || a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 192 && b === 0 && c === 2)
+      || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+      || (a === 203 && b === 0 && c === 113)
+    ) {
+      return "Enter a public website, not a local or private-network address.";
+    }
+  }
+  return "";
+}
+
 function useElapsed(active) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
@@ -16,7 +56,7 @@ function useElapsed(active) {
 }
 
 export function OfferForm({
-  offer, setOffer, sender, setSender, budget, setBudget, maxBudget,
+  offer, setOffer, sender, setSender, websiteUrl, setWebsiteUrl, budget, setBudget, maxBudget,
   maxUploadBytes = 10 * 1024 * 1024, maxPdfPages = 20, maxExtractedChars = 250_000,
   apiBase = "", onSubmit, onSample, busy, note, noteTone,
 }) {
@@ -36,8 +76,9 @@ export function OfferForm({
   const length = offer.trim().length;
   const tooShort = length < 20;
   const tooLong = offer.length > 8000;
+  const websiteUrlError = validateWebsiteUrl(websiteUrl);
   const extractionReady = inputMode === "text" || extractionStatus === "success";
-  const verifyDisabled = busy || extractionStatus === "loading" || !extractionReady || tooShort || tooLong;
+  const verifyDisabled = busy || extractionStatus === "loading" || !extractionReady || tooShort || tooLong || Boolean(websiteUrlError);
   const accept = inputMode === "image" ? ".jpg,.jpeg,.png,image/jpeg,image/png" : ".pdf,application/pdf";
 
   useEffect(() => {
@@ -162,7 +203,7 @@ export function OfferForm({
       transition={{ duration: 0.6, ease, delay: 0.3 }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (!verifyDisabled) onSubmit(inputMode);
+        if (!verifyDisabled) onSubmit(inputMode, websiteUrl.trim());
       }}
     >
       <div className="card-head">
@@ -316,7 +357,34 @@ export function OfferForm({
       <label className="field">
         <span className="label">Recruiter Email (Optional)</span>
         <input type="email" value={sender} onChange={(e) => setSender(e.target.value)} placeholder="hr@company.com" />
+        <span className="field-help">Provide the recruiter's email address if available.</span>
       </label>
+
+      <label className="field">
+        <span className="label">Job Posting / Application URL (Optional)</span>
+        <span className="input-with-icon">
+          <Icon name="globe" size={17} />
+          <input
+            type="url"
+            value={websiteUrl}
+            onChange={(e) => setWebsiteUrl(e.target.value)}
+            placeholder="https://company.com/careers/job-id"
+            maxLength={2048}
+            aria-invalid={Boolean(websiteUrlError)}
+            aria-describedby={websiteUrlError ? "website-url-error" : "website-url-help"}
+            disabled={busy}
+          />
+        </span>
+        <span className="field-help" id="website-url-help">
+          Enter the official careers page or job listing where you found this opportunity.
+        </span>
+        {websiteUrlError && <span className="upload-error" id="website-url-error" role="alert">{websiteUrlError}</span>}
+      </label>
+      <div className="website-notice">
+        <p>Provide a recruiter email, website URL or both for stronger verification. If neither is available, the system can still investigate the submitted job details.</p>
+        <p className="privacy"><Icon name="rule" size={14} /> Public job URLs may be submitted to Google Safe Browsing for a security check. A clean result cannot guarantee website safety.</p>
+        <p className="privacy"><Icon name="alert" size={14} /> Do not submit private application links containing passwords, authentication tokens or personal information.</p>
+      </div>
 
       <button type="button" className="adv-toggle" aria-expanded={showBudget} onClick={() => setShowBudget((v) => !v)}>
         Search budget: <b>{budget}</b> live searches <Icon name="chev" size={14} />
