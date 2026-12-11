@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
 import { ease } from "../lib/motion.js";
+import { formatBytes, ImageUpload } from "./ImageUpload.jsx";
 import { Icon } from "./Icons.jsx";
 
 function validateWebsiteUrl(value) {
@@ -56,46 +57,39 @@ function useElapsed(active) {
 }
 
 export function OfferForm({
-  offer, setOffer, sender, setSender, websiteUrl, setWebsiteUrl, budget, setBudget, maxBudget,
+  textDraft, setTextDraft, sender, setSender, websiteUrl, setWebsiteUrl, budget, setBudget, maxBudget,
   maxUploadBytes = 10 * 1024 * 1024, maxPdfPages = 20, maxExtractedChars = 250_000,
-  apiBase = "", onSubmit, onSample, busy, note, noteTone,
+  imageLimits, apiBase = "", onSubmit, onSample, busy, initializing, note, noteTone,
 }) {
   const [showBudget, setShowBudget] = useState(false);
   const [inputMode, setInputMode] = useState("text");
-  const [textDraft, setTextDraft] = useState(offer);
+  const [extractedOffer, setExtractedOffer] = useState("");
+  const [sampleLoading, setSampleLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [extractionStatus, setExtractionStatus] = useState("idle");
   const [fileError, setFileError] = useState("");
   const [pageCount, setPageCount] = useState(null);
   const [extractionMethod, setExtractionMethod] = useState("");
   const [warnings, setWarnings] = useState([]);
-  const [imagePreview, setImagePreview] = useState("");
   const fileInputRef = useRef(null);
-  const extractingRef = useRef(false);
+  const extractingRef = useRef(null);
+  const sampleRef = useRef(null);
+  const offer = inputMode === "text" ? textDraft : extractedOffer;
   const elapsed = useElapsed(busy);
   const length = offer.trim().length;
   const tooShort = length < 20;
   const tooLong = offer.length > 8000;
   const websiteUrlError = validateWebsiteUrl(websiteUrl);
   const extractionReady = inputMode === "text" || extractionStatus === "success";
-  const verifyDisabled = busy || extractionStatus === "loading" || !extractionReady || tooShort || tooLong || Boolean(websiteUrlError);
-  const accept = inputMode === "image" ? ".jpg,.jpeg,.png,image/jpeg,image/png" : ".pdf,application/pdf";
+  const verifyDisabled = initializing || busy || sampleLoading || extractionStatus === "loading" || !extractionReady || tooShort || tooLong || Boolean(websiteUrlError);
 
-  useEffect(() => {
-    if (inputMode === "text") setTextDraft(offer);
-  }, [inputMode, offer]);
-
-  useEffect(() => {
-    if (!selectedFile || inputMode !== "image") {
-      setImagePreview("");
-      return undefined;
-    }
-    const url = URL.createObjectURL(selectedFile);
-    setImagePreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [selectedFile, inputMode]);
+  useEffect(() => () => {
+    extractingRef.current?.abort();
+    sampleRef.current?.abort();
+  }, []);
 
   const clearFile = () => {
+    setExtractedOffer("");
     setSelectedFile(null);
     setExtractionStatus("idle");
     setFileError("");
@@ -106,31 +100,30 @@ export function OfferForm({
   };
 
   const changeMode = (mode) => {
-    if (mode === inputMode || busy || extractionStatus === "loading") return;
+    if (mode === inputMode || busy || sampleRef.current || extractionStatus === "loading") return;
     clearFile();
     setInputMode(mode);
-    setOffer(mode === "text" ? textDraft : "");
   };
 
   const handleSample = async (name) => {
-    if (busy || extractionStatus === "loading") return;
+    if (busy || extractingRef.current || sampleRef.current || extractionStatus === "loading") return;
     clearFile();
     setInputMode("text");
-    const sample = await onSample(name);
-    if (typeof sample === "string") {
-      setOffer(sample);
-      setTextDraft(sample);
+    const controller = new AbortController();
+    sampleRef.current = controller;
+    setSampleLoading(true);
+    try {
+      const sample = await onSample(name, controller.signal);
+      if (!controller.signal.aborted && typeof sample === "string") setTextDraft(sample);
+    } finally {
+      if (!controller.signal.aborted) setSampleLoading(false);
+      sampleRef.current = null;
     }
-  };
-
-  const formatBytes = (bytes) => {
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
   const processFile = async (file) => {
     if (!file || extractingRef.current || busy) return;
-    setOffer("");
+    setExtractedOffer("");
     setSelectedFile(null);
     setPageCount(null);
     setExtractionMethod("");
@@ -138,14 +131,8 @@ export function OfferForm({
     setFileError("");
     setExtractionStatus("idle");
 
-    const extension = file.name.split(".").pop()?.toLowerCase();
-    const supported = inputMode === "image"
-      ? ["jpg", "jpeg", "png"].includes(extension)
-      : extension === "pdf";
-    if (!supported) {
-      setFileError(inputMode === "image"
-        ? "Choose a JPG, JPEG or PNG image."
-        : "Choose a PDF document.");
+    if (!/\.pdf$/i.test(file.name)) {
+      setFileError("Choose a PDF document.");
       return;
     }
     if (file.size > maxUploadBytes) {
@@ -155,11 +142,12 @@ export function OfferForm({
 
     setSelectedFile(file);
     setExtractionStatus("loading");
-    extractingRef.current = true;
+    const controller = new AbortController();
+    extractingRef.current = controller;
     try {
       const formData = new FormData();
       formData.append("file", file);
-      const response = await fetch(`${apiBase}/api/extract`, { method: "POST", body: formData });
+      const response = await fetch(`${apiBase}/api/extract`, { method: "POST", body: formData, signal: controller.signal });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.success) {
         throw new Error(payload.error || payload.detail || `Extraction failed (${response.status}).`);
@@ -167,16 +155,17 @@ export function OfferForm({
       if (typeof payload.text !== "string" || !payload.text.trim()) {
         throw new Error("No readable text was extracted. Try a clearer image or another document.");
       }
-      setOffer(payload.text);
+      setExtractedOffer(payload.text);
       setPageCount(payload.page_count);
       setExtractionMethod(payload.method || "");
       setWarnings(Array.isArray(payload.warnings) ? payload.warnings : []);
       setExtractionStatus("success");
     } catch (error) {
+      if (controller.signal.aborted) return;
       setExtractionStatus("error");
       setFileError(error instanceof Error ? error.message : "The file could not be processed.");
     } finally {
-      extractingRef.current = false;
+      extractingRef.current = null;
     }
   };
 
@@ -203,7 +192,7 @@ export function OfferForm({
       transition={{ duration: 0.6, ease, delay: 0.3 }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (!verifyDisabled) onSubmit(inputMode, websiteUrl.trim());
+        if (!verifyDisabled) onSubmit(inputMode, websiteUrl.trim(), offer);
       }}
     >
       <div className="card-head">
@@ -212,8 +201,8 @@ export function OfferForm({
           <h2>Verify Job / Internship</h2>
         </div>
         <div className="samples" role="group" aria-label="Load a sample offer">
-          <button type="button" className="pill pill-scam" data-sample="scam" onClick={() => handleSample("scam")}>Scam sample</button>
-          <button type="button" className="pill pill-legit" data-sample="genuine" onClick={() => handleSample("genuine")}>Genuine sample</button>
+          <button type="button" className="pill pill-scam" data-sample="scam" disabled={busy || sampleLoading || extractionStatus === "loading"} onClick={() => handleSample("scam")}>Scam sample</button>
+          <button type="button" className="pill pill-legit" data-sample="genuine" disabled={busy || sampleLoading || extractionStatus === "loading"} onClick={() => handleSample("genuine")}>Genuine sample</button>
         </div>
       </div>
 
@@ -231,7 +220,7 @@ export function OfferForm({
             aria-selected={inputMode === mode}
             aria-controls="input-panel"
             className={`input-tab${inputMode === mode ? " is-active" : ""}`}
-            disabled={busy || extractionStatus === "loading"}
+            disabled={busy || sampleLoading || extractionStatus === "loading"}
             onClick={() => changeMode(mode)}
           >
             {label}
@@ -247,27 +236,30 @@ export function OfferForm({
               <span className="textarea-wrap">
                 <textarea
                   value={offer}
-                  onChange={(e) => { setOffer(e.target.value); setTextDraft(e.target.value); }}
+                  onChange={(e) => setTextDraft(e.target.value)}
                   rows={10}
                   maxLength={8000}
                   placeholder="Paste your job or internship offer here..."
-                  disabled={busy}
+                  disabled={busy || sampleLoading}
                 />
                 <span className="counter">{offer.length.toLocaleString()} / 8,000</span>
               </span>
             </label>
             {length > 0 && tooShort && <p className="hint">Paste the full message, at least a couple of lines.</p>}
           </>
+        ) : inputMode === "image" ? (
+          <ImageUpload limits={imageLimits} apiBase={apiBase} busy={busy}
+            status={extractionStatus} setStatus={setExtractionStatus} offer={offer} setOffer={setExtractedOffer} />
         ) : (
-          <section className="upload-section" aria-label={inputMode === "image" ? "Image upload" : "PDF upload"}>
+          <section className="upload-section" aria-label="PDF upload">
             <input
               ref={fileInputRef}
               className="upload-input"
               type="file"
-              accept={accept}
+              accept=".pdf,application/pdf"
               onChange={onFileChange}
-              aria-label={inputMode === "image" ? "Choose a JPG, JPEG or PNG image" : "Choose a PDF document"}
-              disabled={busy || extractionStatus === "loading"}
+              aria-label="Choose a PDF document"
+              disabled={busy || sampleLoading || extractionStatus === "loading"}
             />
             {!selectedFile ? (
               <div
@@ -275,25 +267,22 @@ export function OfferForm({
                 onDragOver={(event) => event.preventDefault()}
                 onDrop={onDrop}
               >
-                <p className="upload-title">{inputMode === "image" ? "Drop an offer image here" : "Drop a PDF offer here"}</p>
+                <p className="upload-title">Drop a PDF offer here</p>
                 <p className="muted small">
-                  {inputMode === "image" ? "JPG, JPEG or PNG" : `PDF · Up to ${maxPdfPages} pages`}
+                  PDF · Up to {maxPdfPages} pages
                   {" · "}Maximum {formatBytes(maxUploadBytes)}
                 </p>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
                   onClick={() => { if (fileInputRef.current) fileInputRef.current.value = ""; fileInputRef.current?.click(); }}
-                  disabled={busy || extractionStatus === "loading"}
+                  disabled={busy || sampleLoading || extractionStatus === "loading"}
                 >
                   Browse file
                 </button>
               </div>
             ) : (
               <div className="upload-file">
-                {inputMode === "image" && (
-                  <img className="upload-preview" src={imagePreview} alt="Selected job or internship offer preview" />
-                )}
                 <div className="upload-file-info">
                   <b className="upload-filename">{selectedFile.name}</b>
                   <span className="muted small">
@@ -307,11 +296,11 @@ export function OfferForm({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => { if (fileInputRef.current) fileInputRef.current.value = ""; fileInputRef.current?.click(); }}
-                    disabled={busy || extractionStatus === "loading"}
+                    disabled={busy || sampleLoading || extractionStatus === "loading"}
                   >
                     Replace
                   </button>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={clearFile} disabled={busy || extractionStatus === "loading"}>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={clearFile} disabled={busy || sampleLoading || extractionStatus === "loading"}>
                     Remove
                   </button>
                 </div>
@@ -321,7 +310,7 @@ export function OfferForm({
             {extractionStatus === "loading" && (
               <p className="extract-progress" role="status">
                 <span className="spinner" aria-hidden="true" />
-                Extracting text from {inputMode === "image" ? "image" : "PDF"}…
+                Extracting text from PDF…
               </p>
             )}
             {fileError && <p className="upload-error" role="alert">{fileError}</p>}
@@ -339,7 +328,7 @@ export function OfferForm({
                   <span className="textarea-wrap">
                     <textarea
                       value={offer}
-                      onChange={(e) => setOffer(e.target.value)}
+                      onChange={(e) => setExtractedOffer(e.target.value)}
                       rows={10}
                       maxLength={maxExtractedChars}
                       aria-label="Review and edit extracted offer text"

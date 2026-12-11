@@ -1,6 +1,6 @@
 import unittest
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import pymupdf
@@ -54,15 +54,29 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(result.method, "ocr")
         self.assertIn("hr@example.test", result.text)
 
-    def test_missing_tesseract_returns_actionable_configuration_error(self) -> None:
+    def test_missing_tesseract_returns_safe_availability_error(self) -> None:
         with patch.object(preprocessing, "_find_tesseract", return_value=None):
             with patch.object(
                 pytesseract,
-                "get_tesseract_version",
+                "image_to_string",
                 side_effect=pytesseract.pytesseract.TesseractNotFoundError(),
             ):
-                with self.assertRaisesRegex(preprocessing.ExtractionError, "Tesseract OCR is not installed"):
+                with self.assertRaisesRegex(preprocessing.ExtractionError, "temporarily unavailable"):
                     preprocessing.extract_upload(make_png(), "offer.png")
+
+    def test_missing_english_language_data_is_an_availability_error(self) -> None:
+        with patch.object(pytesseract, "image_to_string", side_effect=pytesseract.TesseractError(
+            1, "Error opening data file /internal/path/eng.traineddata"
+        )):
+            with self.assertRaisesRegex(preprocessing.ExtractionError, "temporarily unavailable") as error:
+                preprocessing.extract_upload(make_png(), "offer.png")
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertNotIn("/internal/path", str(error.exception))
+
+    def test_ocr_timeout_returns_clear_error(self) -> None:
+        with patch.object(pytesseract, "image_to_string", side_effect=RuntimeError("Tesseract timeout")):
+            with self.assertRaisesRegex(preprocessing.ExtractionError, "took too long"):
+                preprocessing.extract_upload(make_png(), "offer.png")
 
     def test_tesseract_is_discovered_in_default_windows_install_location(self) -> None:
         with patch.object(preprocessing.sys, "platform", "win32"):
@@ -73,7 +87,7 @@ class PreprocessingTests(unittest.TestCase):
                 ):
                     with patch.object(Path, "is_file", return_value=True):
                         self.assertEqual(
-                            preprocessing._find_tesseract(),
+                            str(PureWindowsPath(preprocessing._find_tesseract())),
                             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
                         )
 

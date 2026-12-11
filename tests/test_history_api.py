@@ -2,11 +2,13 @@ import json
 import os
 import tempfile
 import unittest
+from collections import defaultdict
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 import server
+from test_preprocessing import make_png
 from touchstone.history import VerificationHistoryStore
 
 
@@ -128,6 +130,42 @@ class VerificationHistoryApiTests(unittest.TestCase):
             self.client.get("/api/history").json()["total"],
             1,
         )
+
+    def test_combined_image_review_runs_once_and_produces_report(self):
+        with patch("touchstone.preprocessing._ocr_image", side_effect=[
+            "Synthetic offer for a robotics software internship.",
+            "Recruiter requests an interview before an offer is signed.",
+        ]):
+            extraction = self.client.post("/api/extract/images", files=[
+                ("files", ("offer.png", make_png(), "image/png")),
+                ("files", ("conversation.png", make_png(), "image/png")),
+            ])
+        offer = extraction.json()["text"] + "\nReviewed by the candidate."
+        with patch("server.investigate", side_effect=lambda *args, **kwargs: events()) as investigate:
+            response = self.client.post("/api/investigate", json={
+                "offer": offer, "sender": "recruiting@acme.org",
+                "website_url": "https://acme.org/careers", "input_type": "image", "budget": 4,
+            })
+        self.assertEqual(response.status_code, 200)
+        investigate.assert_called_once()
+        self.assertEqual(investigate.call_args.args[0], offer)
+        record = self.client.get("/api/history").json()["items"][0]
+        self.assertEqual(record["input_type"], "image")
+        report = self.client.get(f"/api/history/{record['id']}/download")
+        self.assertEqual(report.status_code, 200)
+        self.assertTrue(report.content.startswith(b"%PDF"))
+
+    def test_text_investigation_preserves_public_limits(self):
+        body = {"offer": "Synthetic internship offer with enough detail to verify.", "budget": 16}
+        with patch.multiple(server, PUBLIC=True, DAILY_LIMIT=1, MAX_BUDGET=10, _runs=defaultdict(list)):
+            with patch("server.investigate", side_effect=lambda *args, **kwargs: events()) as investigate:
+                self.assertEqual(self.client.post("/api/investigate", json=body).status_code, 200)
+                response = self.client.post("/api/investigate", json=body)
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("Demo limit reached", response.json()["error"])
+        investigate.assert_called_once()
+        self.assertEqual(investigate.call_args.kwargs["budget"], 10)
+        self.assertEqual(self.client.get("/api/history").json()["items"][0]["input_type"], "text")
 
     def test_history_is_private_to_the_owning_session(self):
         verification_id, _ = self._create_report()

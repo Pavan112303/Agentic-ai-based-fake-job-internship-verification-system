@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response  # noqa: E402
+from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 from starlette.datastructures import UploadFile as StarletteUploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse  # noqa: E402
@@ -41,6 +42,10 @@ from touchstone.career import (  # noqa: E402
     generate_career_module,
 )
 from touchstone.preprocessing import (  # noqa: E402
+    IMAGE_BATCH_MAX_FILES,
+    IMAGE_BATCH_MAX_FILE_BYTES,
+    IMAGE_BATCH_MAX_TOTAL_BYTES,
+    IMAGE_BATCH_TIMEOUT_SECONDS,
     MAX_EXTRACTED_CHARS,
     MAX_PDF_PAGES,
     MAX_UPLOAD_BYTES,
@@ -65,8 +70,10 @@ SAMPLES = {"scam": ROOT / "samples" / "scam_impersonation.txt",
 PUBLIC = os.getenv("TOUCHSTONE_PUBLIC", "0") == "1"
 MAX_BUDGET = int(os.getenv("TOUCHSTONE_MAX_BUDGET", "16"))
 DAILY_LIMIT = int(os.getenv("TOUCHSTONE_DAILY_LIMIT", "3"))
+CAREER_CHAT_DAILY_LIMIT = int(os.getenv("CAREER_CHAT_DAILY_LIMIT", "20"))
 _runs: dict[str, list[float]] = defaultdict(list)
 _runs_lock = threading.Lock()
+_career_chat_runs: dict[str, list[float]] = defaultdict(list)
 _extraction_slots = threading.BoundedSemaphore(2)
 _career_contexts = VerificationContextStore(
     db_path=ROOT / "data" / "career_contexts.sqlite3",
@@ -85,13 +92,14 @@ _HISTORY_VERDICTS = {
 
 
 class UploadBodyLimitMiddleware:
-    def __init__(self, app, max_request_bytes: int):
+    def __init__(self, app, request_limits: dict[str, int]):
         self.app = app
-        self.max_request_bytes = max_request_bytes
+        self.request_limits = request_limits
         self.receive_slots = threading.BoundedSemaphore(4)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") != "/api/extract" or scope.get("method") != "POST":
+        max_request_bytes = self.request_limits.get(scope.get("path"))
+        if scope["type"] != "http" or max_request_bytes is None or scope.get("method") != "POST":
             await self.app(scope, receive, send)
             return
 
@@ -102,7 +110,7 @@ class UploadBodyLimitMiddleware:
                 declared_length = int(content_length)
             except ValueError:
                 declared_length = 0
-            if declared_length > self.max_request_bytes:
+            if declared_length > max_request_bytes:
                 response = JSONResponse(
                     {"success": False, "error": "The upload request exceeds the configured size limit."},
                     status_code=413,
@@ -125,7 +133,7 @@ class UploadBodyLimitMiddleware:
                 if message["type"] == "http.disconnect":
                     return
                 chunk = message.get("body", b"")
-                if len(body) + len(chunk) > self.max_request_bytes:
+                if len(body) + len(chunk) > max_request_bytes:
                     response = JSONResponse(
                         {"success": False, "error": "The upload request exceeds the configured size limit."},
                         status_code=413,
@@ -167,7 +175,10 @@ if FRONTEND_ORIGIN:
 # Keep CORS outside the upload limiter so its error responses include CORS headers.
 app.add_middleware(
     UploadBodyLimitMiddleware,
-    max_request_bytes=MAX_UPLOAD_BYTES + 128 * 1024,
+    request_limits={
+        "/api/extract": MAX_UPLOAD_BYTES + 128 * 1024,
+        "/api/extract/images": IMAGE_BATCH_MAX_TOTAL_BYTES + 128 * 1024,
+    },
 )
 app.add_middleware(
     CORSMiddleware,
@@ -196,7 +207,8 @@ class CareerChatTurn(BaseModel):
     content: str = Field(min_length=1, max_length=1_000)
 
 
-class CareerChatRequest(CareerRequest):
+class CareerChatRequest(BaseModel):
+    verification_id: str | None = Field(default=None, min_length=30, max_length=100)
     question: str = Field(min_length=1, max_length=1_000)
     history: list[CareerChatTurn] = Field(default_factory=list, max_length=8)
 
@@ -282,19 +294,24 @@ def _client_ip(request: Request) -> str:
 
 def _take_run(ip: str) -> int | None:
     """Record a run for this IP. Returns runs left today, or None if over the limit."""
+    return _take_daily_slot(_runs, ip, DAILY_LIMIT)
+
+
+def _take_daily_slot(runs: dict[str, list[float]], ip: str, limit: int) -> int | None:
     now = time.time()
     with _runs_lock:
-        recent = [t for t in _runs[ip] if now - t < 86400]
-        if len(recent) >= DAILY_LIMIT:
-            _runs[ip] = recent
+        recent = [t for t in runs.get(ip, []) if now - t < 86400]
+        if len(recent) >= limit:
+            runs[ip] = recent
             return None
         recent.append(now)
-        _runs[ip] = recent
-        return DAILY_LIMIT - len(recent)
+        runs[ip] = recent
+        return limit - len(recent)
 
 
 @app.get("/api/config")
 def config(request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
     session_id, is_new = _session_for_request(request)
     if is_new:
         _set_session_cookie(response, request, session_id)
@@ -303,6 +320,11 @@ def config(request: Request, response: Response) -> dict:
         "max_budget": min(MAX_BUDGET, 16),
         "max_upload_bytes": MAX_UPLOAD_BYTES,
         "max_pdf_pages": MAX_PDF_PAGES,
+        "image_limits": {
+            "max_files": IMAGE_BATCH_MAX_FILES,
+            "max_file_bytes": IMAGE_BATCH_MAX_FILE_BYTES,
+            "max_total_bytes": IMAGE_BATCH_MAX_TOTAL_BYTES,
+        },
         "max_extracted_chars": MAX_EXTRACTED_CHARS,
         "daily_limit": DAILY_LIMIT if PUBLIC else None,
         "llm": os.getenv("LLM_PROVIDER", "gemini"),
@@ -320,17 +342,19 @@ def sample(name: str) -> dict:
     return {"text": path.read_text(encoding="utf-8")}
 
 
-async def _read_upload_limited(upload: StarletteUploadFile) -> bytes:
+async def _read_upload_limited(
+    upload: StarletteUploadFile, max_bytes: int = MAX_UPLOAD_BYTES
+) -> bytes:
     chunks = []
     total = 0
     while True:
-        chunk = await upload.read(min(64 * 1024, MAX_UPLOAD_BYTES - total + 1))
+        chunk = await upload.read(min(64 * 1024, max_bytes - total + 1))
         if not chunk:
             break
         total += len(chunk)
-        if total > MAX_UPLOAD_BYTES:
+        if total > max_bytes:
             raise ExtractionError(
-                f"The file exceeds the {MAX_UPLOAD_BYTES / (1024 * 1024):g} MiB upload limit.",
+                f"The file exceeds the {max_bytes / (1024 * 1024):g} MiB upload limit.",
                 413,
             )
         chunks.append(chunk)
@@ -374,6 +398,66 @@ async def extract_document(request: Request) -> dict:
             {"success": False, "error": str(exc)},
             status_code=exc.status_code,
         )
+    finally:
+        if slot_acquired:
+            _extraction_slots.release()
+        await form.close()
+
+
+@app.post("/api/extract/images")
+async def extract_images(request: Request) -> dict:
+    count_error = f"Upload between 1 and {IMAGE_BATCH_MAX_FILES} JPG, JPEG or PNG images."
+    try:
+        form = await request.form(max_files=IMAGE_BATCH_MAX_FILES, max_fields=0)
+    except StarletteHTTPException as exc:
+        error = count_error if "Too many files" in str(exc.detail) else "Invalid multipart image upload."
+        return JSONResponse({"success": False, "error": error}, status_code=422)
+
+    slot_acquired = False
+    try:
+        uploads = [
+            value for key, value in form.multi_items()
+            if key == "files" and isinstance(value, StarletteUploadFile)
+        ]
+        if not uploads or len(uploads) != len(form.multi_items()):
+            raise ExtractionError(count_error)
+
+        sizes = [upload.size or 0 for upload in uploads]
+        if any(size > IMAGE_BATCH_MAX_FILE_BYTES for size in sizes):
+            limit = IMAGE_BATCH_MAX_FILE_BYTES / (1024 * 1024)
+            raise ExtractionError(f"Each image must be {limit:g} MiB or smaller.", 413)
+        if sum(sizes) > IMAGE_BATCH_MAX_TOTAL_BYTES:
+            limit = IMAGE_BATCH_MAX_TOTAL_BYTES / (1024 * 1024)
+            raise ExtractionError(f"The images together must be {limit:g} MiB or smaller.", 413)
+
+        if not _extraction_slots.acquire(blocking=False):
+            raise ExtractionError("Document extraction is busy. Try again shortly.", 503)
+        slot_acquired = True
+        deadline = time.monotonic() + IMAGE_BATCH_TIMEOUT_SECONDS
+        results = []
+        chunks = []
+        warnings = []
+        for index, upload in enumerate(uploads, start=1):
+            item = {"index": index}
+            try:
+                if time.monotonic() >= deadline:
+                    raise ExtractionError("The batch reached its time limit. Retry this image.")
+                data = await _read_upload_limited(upload, IMAGE_BATCH_MAX_FILE_BYTES)
+                result = await asyncio.to_thread(
+                    extract_upload, data, upload.filename or "", image_deadline=deadline
+                )
+                item.update(success=True, text=result.text)
+                chunks.append(f"Image {index}:\n{result.text}")
+            except ExtractionError as exc:
+                item.update(success=False, error=str(exc))
+                warnings.append(f"Image {index}: {exc}")
+            finally:
+                await upload.close()
+            results.append(item)
+        return {"success": bool(chunks), "text": "\n\n".join(chunks),
+                "results": results, "warnings": warnings}
+    except ExtractionError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=exc.status_code)
     finally:
         if slot_acquired:
             _extraction_slots.release()
@@ -708,20 +792,20 @@ def get_career_context(request: Request) -> dict | JSONResponse:
 @app.post("/api/career/chat", response_model=None)
 async def career_chat(body: CareerChatRequest, request: Request) -> dict | JSONResponse:
     session_id = request.cookies.get(_SESSION_COOKIE, "")
-    if not _SESSION_ID_PATTERN.fullmatch(session_id):
+    verification_id = body.verification_id
+    if verification_id is not None and not _SESSION_ID_PATTERN.fullmatch(session_id):
         return JSONResponse(
             {"success": False, "error": "Verify the opportunity in this browser session first."},
             status_code=401,
         )
     try:
-        context = _career_contexts.get(session_id, body.verification_id)
+        context = _career_contexts.get(session_id, verification_id) if verification_id else None
+        if PUBLIC and _take_daily_slot(_career_chat_runs, _client_ip(request), CAREER_CHAT_DAILY_LIMIT) is None:
+            raise CareerError("Daily career chat limit reached. Try again later.", 429)
         history = [turn.model_dump() for turn in body.history]
-        result = await asyncio.to_thread(
-            generate_career_chat,
-            context,
-            body.question,
-            history,
-        )
+        result = await asyncio.to_thread(generate_career_chat, context, body.question, history)
+        if verification_id is None:
+            return result
         try:
             _career_contexts.get(session_id, body.verification_id)
         except CareerError as exc:
@@ -741,8 +825,14 @@ async def career_chat(body: CareerChatRequest, request: Request) -> dict | JSONR
 
 
 @app.get("/")
+@app.get("/verify", include_in_schema=False)
+@app.get("/history", include_in_schema=False)
 def index() -> FileResponse:
-    return FileResponse(WEB / "index.html")
+    entrypoint = WEB / "index.html"
+    if not entrypoint.is_file():
+        raise HTTPException(404, "Frontend build is unavailable.")
+    return FileResponse(entrypoint)
 
 
-app.mount("/", StaticFiles(directory=WEB), name="web")
+if WEB.is_dir():
+    app.mount("/", StaticFiles(directory=WEB), name="web")

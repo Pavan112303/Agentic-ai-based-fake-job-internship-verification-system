@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -33,8 +34,14 @@ MAX_IMAGE_PIXELS = _positive_int("TOUCHSTONE_MAX_IMAGE_PIXELS", 40_000_000)
 MAX_EXTRACTED_CHARS = _positive_int("TOUCHSTONE_MAX_EXTRACTED_CHARS", 250_000)
 OCR_TIMEOUT_SECONDS = _positive_int("TOUCHSTONE_OCR_TIMEOUT_SECONDS", 30)
 MAX_OCR_SECONDS = _positive_int("TOUCHSTONE_MAX_OCR_SECONDS", 120)
+IMAGE_BATCH_MAX_FILES = 5
+IMAGE_BATCH_MAX_FILE_BYTES = min(5 * 1024 * 1024, MAX_UPLOAD_BYTES)
+IMAGE_BATCH_MAX_TOTAL_BYTES = 15 * 1024 * 1024
+IMAGE_BATCH_TIMEOUT_SECONDS = _positive_int("TOUCHSTONE_IMAGE_BATCH_TIMEOUT_SECONDS", 75)
 PDF_RENDER_MAX_PIXELS = 12_000_000
 PDF_RENDER_MAX_DIMENSION = 3_000
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+_logger = logging.getLogger(__name__)
 
 
 class ExtractionError(Exception):
@@ -65,10 +72,8 @@ def _load_pillow() -> tuple[Any, Any]:
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:
-        raise ExtractionError(
-            "Image processing dependencies are unavailable. Install the project requirements.",
-            503,
-        ) from exc
+        _logger.error("Image extraction unavailable: Pillow dependency missing")
+        raise ExtractionError("Image text extraction is temporarily unavailable.", 503) from exc
     return Image, ImageOps
 
 
@@ -77,25 +82,29 @@ def _open_image(data: bytes, expected_extension: str) -> tuple[Any, str]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as probe:
+                image_format = probe.format
+                width, height = probe.size
+                if image_format not in {"JPEG", "PNG"}:
+                    raise ExtractionError("Only JPEG, JPG and PNG images are supported.")
+                if expected_extension not in IMAGE_EXTENSIONS:
+                    raise ExtractionError("The filename extension does not match an accepted image format.")
+                if (image_format == "JPEG" and expected_extension == ".png") or (
+                    image_format == "PNG" and expected_extension in {".jpg", ".jpeg"}
+                ):
+                    raise ExtractionError("The image content does not match its filename extension.")
+                if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+                    raise ExtractionError(
+                        f"The image dimensions exceed the {MAX_IMAGE_PIXELS:,}-pixel processing limit.",
+                        413,
+                    )
+                probe.verify()
             image = Image.open(BytesIO(data))
-            image_format = image.format
-            width, height = image.size
-            if image_format not in {"JPEG", "PNG"}:
-                raise ExtractionError("Only JPEG, JPG and PNG images are supported.")
-            if expected_extension not in {".jpg", ".jpeg", ".png"}:
-                raise ExtractionError("The filename extension does not match an accepted image format.")
-            if (image_format == "JPEG" and expected_extension == ".png") or (
-                image_format == "PNG" and expected_extension in {".jpg", ".jpeg"}
-            ):
-                raise ExtractionError("The image content does not match its filename extension.")
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise ExtractionError(
-                    f"The image dimensions exceed the {MAX_IMAGE_PIXELS:,}-pixel processing limit.",
-                    413,
-                )
-            image.verify()
-            image = Image.open(BytesIO(data))
-            image.load()
+            try:
+                image.load()
+            except Exception:
+                image.close()
+                raise
         return image, "image/jpeg" if image_format == "JPEG" else "image/png"
     except ExtractionError:
         raise
@@ -144,43 +153,38 @@ def _find_tesseract() -> str | None:
 
 
 def _ocr_image(image: Any, timeout: float = OCR_TIMEOUT_SECONDS) -> str:
+    unavailable = "Image text extraction is temporarily unavailable. Try again later or paste the offer text."
     try:
         import pytesseract
     except ImportError as exc:
-        raise ExtractionError(
-            "OCR dependencies are unavailable. Install the project requirements.",
-            503,
-        ) from exc
+        _logger.error("OCR unavailable: pytesseract dependency missing")
+        raise ExtractionError(unavailable, 503) from exc
 
-    tesseract_path = _find_tesseract()
-    if tesseract_path:
-        pytesseract.pytesseract.tesseract_cmd = tesseract_path
-    try:
-        pytesseract.get_tesseract_version()
-    except pytesseract.pytesseract.TesseractNotFoundError as exc:
-        raise ExtractionError(
-            "Tesseract OCR is not installed or configured. Install Tesseract and set "
-            "TESSERACT_CMD if it is not on PATH. Text-only verification remains available.",
-            503,
-        ) from exc
-
+    pytesseract.pytesseract.tesseract_cmd = _find_tesseract() or "tesseract"
+    deadline = time.monotonic() + timeout
     try:
         prepared = _prepare_image(image)
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("OCR preparation exceeded its deadline")
             return normalize_text(
-                pytesseract.image_to_string(prepared, config="--psm 6", timeout=timeout)
+                pytesseract.image_to_string(prepared, lang="eng", config="--psm 6", timeout=remaining)
             )
         finally:
             prepared.close()
-    except pytesseract.pytesseract.TesseractNotFoundError as exc:
-        raise ExtractionError(
-            "Tesseract OCR is not installed or configured. Install Tesseract and set "
-            "TESSERACT_CMD if it is not on PATH. Text-only verification remains available.",
-            503,
-        ) from exc
+    except (pytesseract.pytesseract.TesseractNotFoundError, PermissionError) as exc:
+        _logger.error("OCR unavailable: Tesseract executable missing or inaccessible")
+        raise ExtractionError(unavailable, 503) from exc
     except pytesseract.pytesseract.TesseractError as exc:
+        detail = str(exc).lower()
+        if "traineddata" in detail or "could not initialize tesseract" in detail:
+            _logger.error("OCR unavailable: Tesseract could not load English language data")
+            raise ExtractionError(unavailable, 503) from exc
+        _logger.warning("Tesseract could not process an image (exit status %s)", exc.status)
         raise ExtractionError("OCR could not read this image. Try a clearer image.") from exc
     except RuntimeError as exc:
+        _logger.warning("OCR exceeded its processing deadline")
         raise ExtractionError("OCR took too long to process this image. Try a smaller or clearer file.") from exc
 
 
@@ -198,10 +202,16 @@ def _check_text_limit(text: str) -> None:
         )
 
 
-def _extract_image(data: bytes, extension: str) -> ExtractionResult:
+def _extract_image(data: bytes, extension: str, deadline: float | None) -> ExtractionResult:
     image, file_type = _open_image(data, extension)
     try:
-        text = _ocr_image(image)
+        if deadline is None:
+            text = _ocr_image(image)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExtractionError("The batch reached its time limit. Retry this image.")
+            text = _ocr_image(image, timeout=min(OCR_TIMEOUT_SECONDS, remaining))
     finally:
         image.close()
     if len(text.strip()) < 20:
@@ -236,10 +246,8 @@ def _extract_pdf(data: bytes) -> ExtractionResult:
     try:
         import pymupdf as fitz
     except ImportError as exc:
-        raise ExtractionError(
-            "PDF processing dependencies are unavailable. Install the project requirements.",
-            503,
-        ) from exc
+        _logger.error("PDF extraction unavailable: PyMuPDF dependency missing")
+        raise ExtractionError("PDF text extraction is temporarily unavailable.", 503) from exc
 
     chunks: list[str] = []
     methods: set[str] = set()
@@ -301,7 +309,9 @@ def _extract_pdf(data: bytes) -> ExtractionResult:
     return ExtractionResult(extracted, "application/pdf", page_count, method, notices)
 
 
-def extract_upload(data: bytes, filename: str) -> ExtractionResult:
+def extract_upload(
+    data: bytes, filename: str, *, image_deadline: float | None = None
+) -> ExtractionResult:
     """Validate actual file contents and extract text without persisting the upload."""
     if not data:
         raise ExtractionError("The uploaded file is empty.")
@@ -312,11 +322,16 @@ def extract_upload(data: bytes, filename: str) -> ExtractionResult:
         )
 
     extension = PurePath(filename.replace("\\", "/")).suffix.lower()
+    if image_deadline is not None:
+        if extension not in IMAGE_EXTENSIONS:
+            raise ExtractionError("Upload a JPG, JPEG or PNG image.")
+        return _extract_image(data, extension, image_deadline)
+
     if b"%PDF-" in data[:1_024]:
         if extension != ".pdf":
             raise ExtractionError("The PDF content does not match its filename extension.")
         return _extract_pdf(data)
 
-    if extension not in {".jpg", ".jpeg", ".png"}:
+    if extension not in IMAGE_EXTENSIONS:
         raise ExtractionError("Unsupported file type. Upload a JPG, JPEG, PNG or PDF file.")
-    return _extract_image(data, extension)
+    return _extract_image(data, extension, image_deadline)

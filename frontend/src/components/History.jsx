@@ -19,7 +19,7 @@ function requestError(response, body) {
   return body?.detail || body?.error || `Request failed (${response.status}).`;
 }
 
-export function VerificationHistory({ apiBase = "", onBack }) {
+export function VerificationHistory({ apiBase = "", onBack, latestVerificationId }) {
   const [records, setRecords] = useState([]);
   const [total, setTotal] = useState(0);
   const [totalSaved, setTotalSaved] = useState(0);
@@ -78,7 +78,7 @@ export function VerificationHistory({ apiBase = "", onBack }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [apiBase, search, verdictFilter, sort, page, refresh]);
+  }, [apiBase, search, verdictFilter, sort, page, refresh, latestVerificationId]);
 
   const deleteRecord = async (record) => {
     const label = record.company_name || "this verification";

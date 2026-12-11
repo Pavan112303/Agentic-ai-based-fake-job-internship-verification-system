@@ -113,6 +113,33 @@ class CareerApiTests(unittest.TestCase):
         self.assertEqual(generate.call_args.args[0], "interview-questions")
         self.assertEqual(generate.call_args.args[1], self.context)
 
+    def test_general_chat_works_without_cookie_and_after_failed_verification(self):
+        answer = {"answer": "Practice describing a project.", "answer_type": "general_guidance"}
+        body = {"question": "How should I prepare for interviews?"}
+        with patch("server.generate_career_chat", return_value=answer) as generate:
+            response = TestClient(server.app).post("/api/career/chat", json=body)
+            self.assertEqual(response.status_code, 200)
+            server._career_contexts.start_run(self.session_id)
+            response = self.client.post("/api/career/chat", json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), answer)
+        self.assertEqual(generate.call_count, 2)
+        self.assertTrue(all(call.args[0] is None for call in generate.call_args_list))
+
+    def test_general_chat_uses_no_research_or_verified_context(self):
+        from touchstone import career
+
+        draft = career.CareerChatDraft(answer="Practice describing a project.",
+                                       answer_type="general_guidance", source_ids=[])
+        with patch.object(career, "_career_settings", return_value={}), \
+             patch.object(career, "_collect_chat_sources") as search, \
+             patch.object(career, "_invoke_structured", return_value=draft) as invoke:
+            reply = career.generate_career_chat(None, "How should I prepare?")
+        search.assert_not_called()
+        self.assertEqual(reply["searches_used"], 0)
+        self.assertEqual(reply["sources"], [])
+        self.assertNotIn("verified_opportunity", invoke.call_args.args[3])
+
     def test_chat_endpoint_uses_the_verified_context_and_returns_chat_response(self) -> None:
         result = {
             "answer": "The verification found this official company careers page.",

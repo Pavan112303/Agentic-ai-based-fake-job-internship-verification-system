@@ -1,0 +1,17 @@
+**
+!requirements.txt
+!server.py
+!touchstone/
+!touchstone/**
+!samples/
+!samples/**
+**/.env*
+**/__pycache__/
+**/*.py[cod]
+**/*.db*
+**/*.sqlite*
+**/.serp_cache/
+**/.venv/
+**/venv/
+**/node_modules/
+**/dist/

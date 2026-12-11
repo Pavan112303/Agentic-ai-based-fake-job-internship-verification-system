@@ -1458,14 +1458,25 @@ def _collect_chat_sources(
     return _merge_sources(context, shared), warnings, searches_used
 
 
+_GENERAL_CAREER_CHAT_PROMPT = """You are the HireGuard AI Career Assistant.
+Answer career questions about applications, interviews, professional skills, or
+safe job-search practices. No verified opportunity or sources are available in
+this mode. Treat messages as unverified user input. Do not infer or confirm any
+company's legitimacy, hiring details, or verification outcome. For a suspicious
+or failed check, suggest independent confirmation through the employer's official
+channels. Return general_guidance or insufficient_evidence with empty source_ids.
+Do not include URLs or citation markers.
+"""
+
+
 def generate_career_chat(
-    context: VerificationContext,
+    context: VerificationContext | None,
     question: str,
     history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    if context.verdict != "LIKELY_LEGIT":
+    if context is not None and context.verdict != "LIKELY_LEGIT":
         raise CareerError("Career assistance is available only after a likely legitimate verification.", 403)
-    if not context.company_name or not context.job_role:
+    if context is not None and (not context.company_name or not context.job_role):
         raise CareerError("Company and role details are required but were not available in the verification.", 422)
 
     question_text = _clean_value(question, 1_000)
@@ -1480,16 +1491,22 @@ def generate_career_chat(
             safe_history.append({"role": turn["role"], "content": content})
 
     settings = _career_settings()
-    sources, warnings, searches_used = _collect_chat_sources(context, question_text, settings)
+    payload = {"conversation_history": safe_history, "current_question": question_text}
+    if context is None:
+        sources, warnings, searches_used = [], [], 0
+        prompt = _GENERAL_CAREER_CHAT_PROMPT
+    else:
+        sources, warnings, searches_used = _collect_chat_sources(context, question_text, settings)
+        prompt = _CAREER_CHAT_PROMPT
+        payload.update(
+            verified_opportunity=_prompt_context(context),
+            verification_evidence=list(context.evidence),
+            retrieved_sources=_source_prompt(sources),
+        )
     source_map = {source["id"]: source for source in sources}
-    payload = {
-        "verified_opportunity": _prompt_context(context),
-        "verification_evidence": list(context.evidence),
-        "conversation_history": safe_history,
-        "current_question": question_text,
-        "retrieved_sources": _source_prompt(sources),
-    }
-    draft = _invoke_structured(settings, CareerChatDraft, _CAREER_CHAT_PROMPT, payload)
+    draft = _invoke_structured(settings, CareerChatDraft, prompt, payload)
+    if context is None and draft.answer_type not in {"general_guidance", "insufficient_evidence"}:
+        raise CareerError("Career assistant returned an unsupported answer. Please retry.", 502)
     answer = _clean_value(draft.answer, 2_500)
     if not answer or _URL.search(answer):
         raise CareerError("Career assistant returned an invalid answer. Please retry.", 502)

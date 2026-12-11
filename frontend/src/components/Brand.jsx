@@ -16,42 +16,43 @@ export function HireGuardMark({ size = 30, draw = true }) {
   );
 }
 
-export function TopBar({ page = "home", onPageChange = () => {} }) {
+function RouteLink({ href, navigate, children, ...props }) {
+  return (
+    <a href={href} {...props} onClick={(event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey
+        || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      navigate(href);
+    }}>
+      {children}
+    </a>
+  );
+}
+
+export function TopBar({ page, navigate }) {
   return (
     <header className="topbar">
       <div className="wrap topbar-inner">
-        <a className="brand" href="/" aria-label="HireGuard AI home">
+        <RouteLink className="brand" href="/" navigate={navigate} aria-label="HireGuard AI home">
           <HireGuardMark />
           <span className="brand-name">HireGuard <em>AI</em></span>
-        </a>
+        </RouteLink>
         <nav className="topnav" aria-label="Main">
-          {page === "history" ? (
-            <>
-              <a href="#home" onClick={(event) => { event.preventDefault(); onPageChange("home"); }}>Back to Verification</a>
-              <a href="#history" aria-current="page"><Icon name="history" size={15} /> History</a>
-            </>
-          ) : (
-            <>
-              <a href="#home">Home</a>
-              <a href="#how">How It Works</a>
-              <a href="#check">Verify Job</a>
-              <a href="#career">Career Assistance</a>
-              <a href="#about">About</a>
-              <a
-                href="#history"
-                onClick={(event) => { event.preventDefault(); onPageChange("history"); }}
-              >
-                <Icon name="history" size={15} /> History
-              </a>
-            </>
-          )}
+          <RouteLink href="/" navigate={navigate} aria-current={page === "home" ? "page" : undefined}>Home</RouteLink>
+          <RouteLink href="/#how" navigate={navigate}>How It Works</RouteLink>
+          <RouteLink href="/verify" navigate={navigate} aria-current={page === "verify" ? "page" : undefined}>Verify Job</RouteLink>
+          <RouteLink href="/verify#career" navigate={navigate}>Career Assistance</RouteLink>
+          <RouteLink href="/#about" navigate={navigate}>About</RouteLink>
+          <RouteLink href="/history" navigate={navigate} aria-current={page === "history" ? "page" : undefined}>
+            <Icon name="history" size={15} /> History
+          </RouteLink>
         </nav>
       </div>
     </header>
   );
 }
 
-export function Footer({ onPageChange = () => {} }) {
+export function Footer({ navigate }) {
   return (
     <footer className="footer">
       <div className="wrap footer-grid">
@@ -63,8 +64,8 @@ export function Footer({ onPageChange = () => {} }) {
         </div>
         <div className="footer-links">
           <b>Explore</b>
-          <button type="button" onClick={() => onPageChange("home")}>Verification</button>
-          <button type="button" onClick={() => onPageChange("history")}>Verification History</button>
+          <RouteLink href="/verify" navigate={navigate}>Verification</RouteLink>
+          <RouteLink href="/history" navigate={navigate}>Verification History</RouteLink>
         </div>
         <div className="footer-inner footer-safety">
           <b>Stay safe</b>

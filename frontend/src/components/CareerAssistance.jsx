@@ -17,7 +17,6 @@ export function CareerAssistance({
   verificationId,
   careerContext,
   restoreError = "",
-  runId,
   apiBase = "",
 }) {
   const [messages, setMessages] = useState([]);
@@ -42,22 +41,23 @@ export function CareerAssistance({
   const jobRole = recoveredEligible
     ? careerContext.claimed_role
     : typeof claims?.claimed_role === "string" ? claims.claimed_role.trim() : "";
-  const unlocked = Boolean(
+  const hasVerifiedContext = Boolean(
     activeVerificationId
     && companyName?.trim()
     && jobRole?.trim()
     && (favourable || recoveredEligible),
   );
 
+  const chatVerificationId = hasVerifiedContext ? activeVerificationId : null;
+
   useEffect(() => {
     requestRef.current?.abort();
     requestRef.current = null;
     setMessages([]);
-    setQuestion("");
     setLoading(false);
     setError("");
     return () => requestRef.current?.abort();
-  }, [runId]);
+  }, [chatVerificationId]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -66,7 +66,7 @@ export function CareerAssistance({
   const sendQuestion = async (event) => {
     event.preventDefault();
     const text = question.trim();
-    if (!text || loading || !unlocked) return;
+    if (!text || loading || requestRef.current) return;
 
     const history = messages
       .slice(-MAX_HISTORY)
@@ -87,7 +87,7 @@ export function CareerAssistance({
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ verification_id: activeVerificationId, question: text, history }),
+        body: JSON.stringify({ verification_id: chatVerificationId, question: text, history }),
         signal: controller.signal,
       });
       const data = await response.json().catch(() => ({}));
@@ -123,28 +123,17 @@ export function CareerAssistance({
     }
   };
 
-  let availabilityMessage = "Verify a job or internship to unlock career assistance.";
-  if (status === "running") {
-    availabilityMessage = "Career chat unlocks after verification is complete.";
-  } else if (favourable && !unlocked) {
-    availabilityMessage = "Company and role details are required to start career chat.";
-  } else if (status === "done" && !favourable) {
-    availabilityMessage = "Career chat is available only after a likely legitimate verification.";
-  } else if (status === "error") {
-    availabilityMessage = "Complete a successful verification to unlock career chat.";
-  } else if (restoreError && status === "idle") {
-    availabilityMessage = restoreError;
-  } else if (recoveredEligible && status === "idle") {
-    availabilityMessage = "Your verified career context has been restored. Continue your questions below.";
-  }
+  const availabilityMessage = !hasVerifiedContext
+    ? "Ask general career questions at any time. Verified company and role details are available after an eligible result."
+    : restoreError;
 
   return (
     <section id="career" className="wrap career-section" aria-labelledby="career-title">
       <div className="section-heading">
         <p className="eyebrow">Career Assistance</p>
         <h2 id="career-title">Ask the AI Career Assistant</h2>
-        <p>{availabilityMessage}</p>
-        {unlocked && (
+        {availabilityMessage && <p>{availabilityMessage}</p>}
+        {hasVerifiedContext && (
           <p className="career-qualified">
             <b>{companyName}</b> · {jobRole}. Answers are guidance, not a guarantee of authenticity;
             verify important details through official channels.
@@ -154,8 +143,10 @@ export function CareerAssistance({
 
       <div className="career-chat-panel">
         <div className="career-chat-context">
-          <b>{unlocked ? `${companyName} · ${jobRole}` : "Context-aware career support"}</b>
-          <span>Ask about the result, company, role, interview preparation, or next steps.</span>
+          <b>{hasVerifiedContext ? `${companyName} · ${jobRole}` : "General career support"}</b>
+          <span>{hasVerifiedContext
+            ? "Ask about the result, company, role, or next steps."
+            : "Ask about applications, interview preparation, or how to check an offer safely."}</span>
         </div>
 
         <div className="career-chat-window" role="log" aria-live="polite" aria-relevant="additions text">
@@ -193,20 +184,18 @@ export function CareerAssistance({
                 event.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder={unlocked
+            placeholder={hasVerifiedContext
               ? "Ask a question about this company or role…"
-              : "Draft a question here; verify an opportunity before sending…"}
+              : "Ask a career question…"}
             maxLength={MAX_QUESTION_LENGTH}
             rows={2}
             disabled={loading}
           />
           <div className="career-chat-form-footer">
             <span>
-              {question.length}/{MAX_QUESTION_LENGTH} · {unlocked
-                ? "Press Enter to send, Shift+Enter for a new line"
-                : "You can draft a question now; sending unlocks after a likely legitimate verification."}
+              {question.length}/{MAX_QUESTION_LENGTH} · Press Enter to send, Shift+Enter for a new line
             </span>
-            <button className="btn btn-dark" type="submit" disabled={!unlocked || loading || !question.trim()}>
+            <button className="btn btn-dark" type="submit" disabled={loading || !question.trim()}>
               {loading ? "Sending…" : "Send question"}
             </button>
           </div>
